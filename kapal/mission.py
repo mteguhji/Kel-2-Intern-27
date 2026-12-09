@@ -1,0 +1,469 @@
+"""State machine misi otonom kapal (OOP, tanpa I/O kamera/MAVLink).
+
+Urutan misi:
+  1. 3 gerbang river (hijau kiri, merah kanan)
+  2. Lewati bola hitam (posisi di kiri kapal) -> belok kiri
+  3. Foto box kuning (otomatis saat terlihat jelas waktu belok, atau arahkan ke tengah)
+  4. Kembali lurus -> dekati & tabrak bola biru -> SELESAI
+"""
+
+from __future__ import annotations
+
+import math
+
+from .config import Config
+from .models import Command, Detection, MissionStatus, Scene, State, VehicleState
+from .tracker import GateCounter
+
+
+def selisih_heading(target: float, sekarang: float) -> float:
+    """Selisih sudut kompas pada rentang [-180, +180). Positif = target di kanan."""
+    return (target - sekarang + 180.0) % 360.0 - 180.0
+
+
+class MissionController:
+    """Pengendali logika misi lengkap dengan smoothing steering untuk webcam buram."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.gate_counter = GateCounter(cfg)
+
+        self._state = State.CARI_GERBANG
+        self._waktu_masuk_state: float | None = None
+        self._catatan = "Mencari gerbang"
+
+        # Filter EMA error_x untuk meredam getaran bounding box dari webcam buram
+        self._smooth_err_x: float | None = None
+
+        # Memori fase gerbang
+        self._gate_last_seen_t: float | None = None
+        self._last_gate_err = 0.0
+        self._waktu_lewat_gerbang = -math.inf
+        self._hitam_konsisten = 0
+
+        # Memori fase hitam & belok kiri
+        self._hitam_dekat = False
+        self._hitam_last_x = 0.0
+        self._hitam_hilang_t: float | None = None
+        self._heading_prev_belok = 0.0
+        self._akumulasi_belok_kiri = 0.0
+        self._heading_jalur_biru = 0.0
+
+        # Memori fase foto box kuning
+        self._stabil_kuning = 0
+        self._percobaan_foto = 0
+        self._foto_tersimpan = False
+        self._kuning_pernah_lihat = False
+        self._kuning_hilang_frames = 0
+        self._kuning_last_err = 0.0
+        self._heading_prev_kuning = 0.0
+        self._akumulasi_cari_kuning = 0.0
+
+        # Memori fase bola biru
+        self._biru_last_seen_t: float | None = None
+        self._biru_last_err = 0.0
+        self._heading_tabrak = 0.0
+        self._waktu_mulai_tabrak = 0.0
+
+    @property
+    def state(self) -> State:
+        return self._state
+
+    @property
+    def locked_pair(self) -> tuple[int, int] | None:
+        return self.gate_counter.locked_pair
+
+    @property
+    def passed_ids(self) -> set[tuple[str, int]]:
+        return self.gate_counter.passed_ids
+
+    def konfirmasi_foto(self, berhasil: bool) -> None:
+        if berhasil:
+            self._foto_tersimpan = True
+            self._catatan = "Foto kuning tersimpan"
+
+    def _pindah(self, baru: State, t: float, catatan: str) -> None:
+        self._state = baru
+        self._waktu_masuk_state = t
+        self._smooth_err_x = None
+        self._catatan = catatan
+
+    def _haluskan_error(self, raw_err: float) -> float:
+        """EMA + deadzone ringan agar kapal tidak bergetar saat deteksi webcam ber-noise."""
+        alpha = self.cfg.ema_steering
+        if self._smooth_err_x is None:
+            self._smooth_err_x = raw_err
+        else:
+            self._smooth_err_x = alpha * raw_err + (1.0 - alpha) * self._smooth_err_x
+        if abs(self._smooth_err_x) < self.cfg.deadzone_error_x:
+            return 0.0
+        return self._smooth_err_x
+
+    def _cmd(
+        self,
+        t: float,
+        maju: float,
+        belok: float,
+        alasan: str,
+        ambil_foto: bool = False,
+    ) -> Command:
+        m = max(-self.cfg.batas_kecepatan, min(self.cfg.batas_kecepatan, float(maju)))
+        b = max(-self.cfg.batas_belok, min(self.cfg.batas_belok, float(belok)))
+        return Command(t=float(t), maju=m, belok=b, alasan=alasan, ambil_foto=ambil_foto)
+
+    def _arah_scan(self, t: float, basis: float = 0.0) -> float:
+        arah_awal = -1.0 if basis < 0.0 else 1.0
+        if self._waktu_masuk_state is None:
+            return arah_awal
+        return arah_awal if (int((t - self._waktu_masuk_state) / 2.5) % 2 == 0) else -arah_awal
+
+    def step(self, scene: Scene, vehicle: VehicleState, t: float) -> tuple[Command, MissionStatus]:
+        """Hitung perintah gerak satu iterasi berdasarkan Scene & VehicleState."""
+        if self._waktu_masuk_state is None:
+            self._waktu_masuk_state = t
+        if self._gate_last_seen_t is None:
+            self._gate_last_seen_t = t
+        if self._biru_last_seen_t is None:
+            self._biru_last_seen_t = t
+
+        st = self._state
+        if st in (State.CARI_GERBANG, State.LEWATI_GERBANG):
+            cmd = self._fase_gerbang(scene, vehicle, t)
+        elif st == State.CARI_HITAM:
+            cmd = self._fase_cari_hitam(scene, t)
+        elif st == State.LEWATI_HITAM:
+            cmd = self._fase_lewati_hitam(scene, vehicle, t)
+        elif st == State.BELOK_KIRI:
+            cmd = self._fase_belok_kiri(scene, vehicle, t)
+        elif st == State.ARAHKAN_KUNING:
+            cmd = self._fase_arahkan_kuning(scene, vehicle, t)
+        elif st == State.FOTO_KUNING:
+            cmd = self._fase_foto_kuning(t)
+        elif st == State.KEMBALI_KE_BIRU:
+            cmd = self._fase_kembali_ke_biru(scene, vehicle, t)
+        elif st == State.CARI_BIRU:
+            cmd = self._fase_cari_biru(scene, vehicle, t)
+        elif st == State.DEKATI_BIRU:
+            cmd = self._fase_dekati_biru(scene, vehicle, t)
+        elif st == State.TABRAK_BIRU:
+            cmd = self._fase_tabrak_biru(scene, vehicle, t)
+        else:
+            cmd = self._cmd(t, 0.0, 0.0, f"Selesai ({st.value})")
+
+        status = MissionStatus(
+            state=self._state,
+            gerbang_dilewati=self.gate_counter.count,
+            catatan=self._catatan,
+            foto_tersimpan=self._foto_tersimpan,
+        )
+        return cmd, status
+
+    # ------------------------------------------------------------ 1. Fase River
+
+    def _selesai_satu_gerbang(self, t: float) -> Command:
+        cfg = self.cfg
+        self._waktu_lewat_gerbang = t
+        if self.gate_counter.count >= cfg.n_gerbang:
+            if cfg.river_only:
+                self._pindah(State.SELESAI, t, f"River selesai ({cfg.n_gerbang}/{cfg.n_gerbang})")
+                return self._cmd(t, 0.0, 0.0, self._catatan)
+            self._pindah(State.CARI_HITAM, t, "3 gerbang lewat, cari bola hitam")
+            return self._cmd(t, cfg.laju_hitam * 0.6, 0.0, self._catatan)
+        self._pindah(State.CARI_GERBANG, t, f"Gerbang {self.gate_counter.count}/{cfg.n_gerbang} lewat")
+        return self._cmd(t, cfg.laju_gerbang * 0.6, 0.0, self._catatan)
+
+    def _fase_gerbang(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        counted = self.gate_counter.update(scene, vehicle, t)
+
+        if scene.gate is not None:
+            self._hitam_konsisten = 0
+            self._gate_last_seen_t = t
+            if self._state != State.LEWATI_GERBANG:
+                self._pindah(State.LEWATI_GERBANG, t, "Mengikuti gerbang")
+
+            if counted:
+                return self._selesai_satu_gerbang(t)
+
+            # Abaikan pasangan silang saat sedang di mulut gerbang (armed)
+            dy_g = abs(scene.gate.hijau.y2_ratio - scene.gate.merah.y2_ratio)
+            min_y2 = min(scene.gate.hijau.y2_ratio, scene.gate.merah.y2_ratio)
+            if self.gate_counter.armed and scene.gate.y2_max_ratio >= cfg.y_batas and min_y2 < 0.58 and dy_g >= 0.18:
+                return self._cmd(t, cfg.laju_gerbang * 0.7, 0.0, "Tahan lurus di mulut gerbang")
+
+            err = self._haluskan_error(scene.gate.error_x)
+            self._last_gate_err = err
+            belok = cfg.kp_belok * err
+            maju = cfg.laju_gerbang * max(cfg.faktor_min, 1.0 - abs(err))
+
+            # Haluskan belokan pasca-gerbang bila bola sisa masih dekat di pinggir
+            sisa_dekat = any(
+                d.kelas in ("hijau", "merah") and d.y2_ratio >= 0.85 and abs(d.error_x) >= 0.60
+                for d in scene.deteksi
+            )
+            if sisa_dekat and (t - self._waktu_lewat_gerbang) <= 0.8:
+                belok = max(-10.0, min(10.0, belok))
+                maju = max(maju, cfg.laju_gerbang * 0.6)
+
+            return self._cmd(t, maju, belok, f"Gerbang err={err:+.2f}")
+
+        if counted:
+            self._hitam_konsisten = 0
+            return self._selesai_satu_gerbang(t)
+
+        # Fallback gerbang ke-3 jika bola hitam muncul konsisten setelah gerbang hilang
+        if not cfg.river_only and self.gate_counter.count >= (cfg.n_gerbang - 1):
+            self._hitam_konsisten = self._hitam_konsisten + 1 if scene.hitam is not None else 0
+            if (t - self._gate_last_seen_t) >= cfg.timeout_hilang and self._hitam_konsisten >= cfg.fallback_hitam_frames:
+                self.gate_counter.paksa_selesai(cfg.n_gerbang)
+                self._hitam_dekat = scene.hitam.y2_ratio >= cfg.y_batas_hitam if scene.hitam else False
+                self._hitam_last_x = scene.hitam.error_x if scene.hitam else 0.0
+                self._hitam_hilang_t = None
+                self._pindah(State.LEWATI_HITAM, t, "Fallback gerbang terakhir -> lewati hitam")
+                return self._cmd(t, cfg.laju_hitam * 0.6, 0.0, self._catatan)
+        else:
+            self._hitam_konsisten = 0
+
+        # Terlihat 1 bola gerbang saja
+        if scene.satu_buoy is not None:
+            buoy = scene.satu_buoy
+            self._gate_last_seen_t = t
+            if self.gate_counter.armed:
+                return self._cmd(t, cfg.laju_gerbang * 0.7, 0.0, "Melintasi gerbang, tahan lurus")
+            lihat_hijau = buoy.kelas == "hijau"
+            arah = (1.0 if lihat_hijau else -1.0) if cfg.gerbang_hijau_kiri else (-1.0 if lihat_hijau else 1.0)
+            self._last_gate_err = arah * 0.4
+            return self._cmd(t, cfg.laju_nudge, arah * cfg.belok_nudge, f"Nudge cari pasangan {buoy.kelas}")
+
+        # Gerbang hilang sementara atau perlu scan ulang
+        if self._state == State.LEWATI_GERBANG:
+            if (t - self._gate_last_seen_t) <= cfg.timeout_hilang:
+                return self._cmd(t, cfg.laju_gerbang * 0.5, cfg.kp_belok * self._last_gate_err * 0.5, "Tahan arah gerbang")
+            self._pindah(State.CARI_GERBANG, t, "Gerbang hilang, scan ulang")
+
+        if (t - self._waktu_masuk_state) >= cfg.timeout_cari:
+            self._pindah(State.FAILSAFE_BERHENTI, t, "Timeout cari gerbang")
+            return self._cmd(t, 0.0, 0.0, self._catatan)
+
+        arah = self._arah_scan(t, self._last_gate_err)
+        return self._cmd(t, cfg.laju_maju_scan, arah * cfg.laju_scan, "Scan gerbang")
+
+    # ---------------------------------------------------- 2. Fase Hitam & Belok
+
+    def _kendali_hitam(self, hitam: Detection, t: float) -> Command:
+        cfg = self.cfg
+        err = self._haluskan_error(hitam.error_x - cfg.target_x_hitam)
+        maju = cfg.laju_hitam * max(cfg.faktor_min, 1.0 - 0.5 * abs(err))
+        return self._cmd(t, maju, cfg.kp_hitam * err, "Jaga hitam di kiri")
+
+    def _fase_cari_hitam(self, scene: Scene, t: float) -> Command:
+        cfg = self.cfg
+        if scene.hitam is not None:
+            self._hitam_dekat = scene.hitam.y2_ratio >= cfg.y_batas_hitam
+            self._hitam_last_x = scene.hitam.error_x
+            self._hitam_hilang_t = None
+            self._pindah(State.LEWATI_HITAM, t, "Bola hitam terlihat")
+            return self._kendali_hitam(scene.hitam, t)
+
+        if (t - self._waktu_masuk_state) >= cfg.timeout_cari_hitam:
+            self._pindah(State.FAILSAFE_BERHENTI, t, "Timeout cari hitam")
+            return self._cmd(t, 0.0, 0.0, self._catatan)
+
+        return self._cmd(t, cfg.laju_hitam * 0.5, self._arah_scan(t, -0.5) * cfg.laju_scan * 0.5, "Cari hitam")
+
+    def _fase_lewati_hitam(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        if scene.hitam is not None:
+            self._hitam_last_x = scene.hitam.error_x
+            self._hitam_hilang_t = None
+            if scene.hitam.y2_ratio >= cfg.y_batas_hitam:
+                self._hitam_dekat = True
+            return self._kendali_hitam(scene.hitam, t)
+
+        if self._hitam_dekat and self._hitam_last_x <= 0.0:
+            if self._hitam_hilang_t is None:
+                self._hitam_hilang_t = t
+            if (t - self._hitam_hilang_t) >= cfg.jeda_aman_hitam:
+                self._heading_prev_belok = vehicle.heading
+                self._akumulasi_belok_kiri = 0.0
+                self._foto_tersimpan = False
+                self._pindah(State.BELOK_KIRI, t, "Hitam lewat, mulai belok kiri")
+                return self._cmd(t, cfg.laju_saat_belok, -cfg.laju_belok_kiri, self._catatan)
+            return self._cmd(t, cfg.laju_hitam * 0.7, 0.0, "Maju lurus agar buritan aman")
+
+        belok = cfg.kp_hitam * (self._hitam_last_x - cfg.target_x_hitam) * 0.4
+        return self._cmd(t, cfg.laju_hitam * 0.6, belok, "Hitam hilang sementara")
+
+    def _fase_belok_kiri(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        self._akumulasi_belok_kiri += -selisih_heading(vehicle.heading, self._heading_prev_belok)
+        self._heading_prev_belok = vehicle.heading
+
+        ambil_foto = (
+            not self._foto_tersimpan
+            and scene.kuning is not None
+            and scene.kuning.conf >= cfg.conf_foto
+            and scene.kuning.area_ratio >= cfg.area_foto
+            and abs(scene.kuning.error_x) <= 0.30
+        )
+
+        biru_tengah = scene.biru is not None and abs(scene.biru.error_x) <= cfg.ambang_biru_tengah_belok
+        biru_dekat = biru_tengah and (
+            scene.biru.y2_ratio >= 0.65 or scene.biru.area_ratio >= cfg.ambang_dekat_biru * 0.5
+        )
+        selesai_belok = (
+            (self._akumulasi_belok_kiri >= cfg.sudut_belok_min and biru_tengah)
+            or (self._akumulasi_belok_kiri >= 25.0 and biru_dekat)
+            or self._akumulasi_belok_kiri >= cfg.sudut_belok_maks
+        )
+
+        if selesai_belok:
+            self._heading_jalur_biru = vehicle.heading
+            if self._foto_tersimpan:
+                if scene.biru is not None:
+                    self._biru_last_seen_t = t
+                    self._biru_last_err = scene.biru.error_x
+                    self._pindah(State.DEKATI_BIRU, t, "Belok selesai, dekati biru")
+                    return self._kendali_biru(scene.biru, t)
+                self._pindah(State.CARI_BIRU, t, "Belok selesai, cari biru")
+                return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+
+            self._stabil_kuning = 0
+            self._percobaan_foto = 0
+            self._kuning_pernah_lihat = False
+            self._kuning_hilang_frames = 0
+            self._kuning_last_err = 0.0
+            self._heading_prev_kuning = vehicle.heading
+            self._akumulasi_cari_kuning = 0.0
+            self._pindah(State.ARAHKAN_KUNING, t, "Arahkan ke box kuning")
+            maju = cfg.laju_maju_arahkan_kuning if cfg.mode_foto == "tengah" else cfg.laju_dekat
+            return self._cmd(t, maju, 0.0, self._catatan, ambil_foto=ambil_foto)
+
+        return self._cmd(t, cfg.laju_saat_belok, -cfg.laju_belok_kiri, "Belok kiri", ambil_foto=ambil_foto)
+
+    # ------------------------------------------------------- 3. Fase Foto Kuning
+
+    def _fase_arahkan_kuning(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        durasi = t - self._waktu_masuk_state
+
+        if cfg.mode_foto == "sambil_jalan":
+            if scene.kuning is not None and scene.kuning.conf >= cfg.conf_foto and scene.kuning.area_ratio >= cfg.area_foto:
+                self._pindah(State.KEMBALI_KE_BIRU, t, "Foto kuning sambil jalan")
+                return self._cmd(t, cfg.laju_dekat, 0.0, self._catatan, ambil_foto=True)
+            if durasi >= cfg.timeout_kuning:
+                self._pindah(State.KEMBALI_KE_BIRU, t, "Timeout kuning, lanjut ke biru")
+                return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+            err_h = selisih_heading(self._heading_jalur_biru, vehicle.heading)
+            return self._cmd(t, cfg.laju_dekat, cfg.kp_heading * err_h, "Menunggu kuning")
+
+        self._akumulasi_cari_kuning += selisih_heading(vehicle.heading, self._heading_prev_kuning)
+        self._heading_prev_kuning = vehicle.heading
+
+        if durasi >= cfg.timeout_kuning:
+            self._pindah(State.KEMBALI_KE_BIRU, t, "Timeout cari kuning, lanjut ke biru")
+            return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+
+        if scene.kuning is None:
+            if self._kuning_pernah_lihat:
+                self._kuning_hilang_frames += 1
+                if self._kuning_hilang_frames < 5:
+                    return self._cmd(t, cfg.laju_maju_arahkan_kuning, cfg.kp_kuning * self._kuning_last_err * 0.5, "Tahan arah kuning")
+            if self._akumulasi_cari_kuning >= cfg.sudut_cari_kuning_maks:
+                self._pindah(State.KEMBALI_KE_BIRU, t, "Batas sudut cari kuning, lanjut ke biru")
+                return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+            return self._cmd(t, cfg.laju_maju_arahkan_kuning, cfg.laju_cari_kuning, "Putar kanan cari kuning")
+
+        self._kuning_pernah_lihat = True
+        self._kuning_hilang_frames = 0
+        self._kuning_last_err = scene.kuning.error_x
+        if abs(scene.kuning.error_x) <= cfg.tol_tengah:
+            self._stabil_kuning += 1
+            if self._stabil_kuning >= cfg.n_stabil:
+                self._percobaan_foto = 0
+                self._pindah(State.FOTO_KUNING, t, "Kuning di tengah, foto")
+                return self._cmd(t, 0.0, 0.0, self._catatan, ambil_foto=True)
+        else:
+            self._stabil_kuning = 0
+
+        return self._cmd(t, cfg.laju_maju_arahkan_kuning, cfg.kp_kuning * scene.kuning.error_x, "Arahkan kuning")
+
+    def _fase_foto_kuning(self, t: float) -> Command:
+        if self._foto_tersimpan or self._percobaan_foto >= self.cfg.maks_percobaan_foto:
+            self._pindah(State.KEMBALI_KE_BIRU, t, "Lanjut ke jalur biru")
+            return self._cmd(t, self.cfg.laju_kembali_biru, 0.0, self._catatan)
+        self._percobaan_foto += 1
+        return self._cmd(t, 0.0, 0.0, "Menyimpan foto kuning", ambil_foto=True)
+
+    # ------------------------------------------------------- 4. Fase Tabrak Biru
+
+    def _kendali_biru(self, biru: Detection, t: float) -> Command:
+        cfg = self.cfg
+        err = self._haluskan_error(biru.error_x)
+        maju = cfg.laju_dekat * max(cfg.faktor_min, 1.0 - abs(err))
+        return self._cmd(t, maju, cfg.kp_belok * err, "Dekati bola biru")
+
+    def _fase_kembali_ke_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        if scene.biru is not None:
+            self._biru_last_seen_t = t
+            self._biru_last_err = scene.biru.error_x
+            self._pindah(State.DEKATI_BIRU, t, "Bola biru terlihat")
+            return self._kendali_biru(scene.biru, t)
+
+        err_h = selisih_heading(self._heading_jalur_biru, vehicle.heading)
+        if abs(err_h) <= cfg.tol_heading_biru:
+            self._pindah(State.CARI_BIRU, t, "Heading kembali, cari biru")
+            return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+        return self._cmd(t, cfg.laju_kembali_biru, cfg.kp_heading * err_h, "Kembali ke heading biru")
+
+    def _fase_cari_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        if scene.biru is not None:
+            self._biru_last_seen_t = t
+            self._biru_last_err = scene.biru.error_x
+            self._pindah(State.DEKATI_BIRU, t, "Bola biru ditemukan")
+            return self._kendali_biru(scene.biru, t)
+
+        if (t - self._waktu_masuk_state) >= cfg.timeout_biru:
+            self._pindah(State.FAILSAFE_BERHENTI, t, "Timeout cari biru")
+            return self._cmd(t, 0.0, 0.0, self._catatan)
+
+        arah = self._arah_scan(t, selisih_heading(self._heading_jalur_biru, vehicle.heading))
+        return self._cmd(t, cfg.laju_kembali_biru, arah * cfg.laju_scan * 0.6, "Scan bola biru")
+
+    def _fase_dekati_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        if scene.biru is not None:
+            self._biru_last_seen_t = t
+            self._biru_last_err = scene.biru.error_x
+            siap_tabrak = (
+                (scene.biru.area_ratio >= cfg.ambang_dekat_biru or scene.biru.y2_ratio >= cfg.y_batas_biru)
+                and abs(scene.biru.error_x) <= cfg.ambang_lurus
+            )
+            if siap_tabrak:
+                self._heading_tabrak = vehicle.heading
+                self._waktu_mulai_tabrak = t
+                self._pindah(State.TABRAK_BIRU, t, "Dorong tabrak bola biru")
+                return self._cmd(t, cfg.laju_tabrak, cfg.kp_belok * scene.biru.error_x, self._catatan)
+            return self._kendali_biru(scene.biru, t)
+
+        if (t - self._biru_last_seen_t) > cfg.timeout_hilang:
+            self._pindah(State.CARI_BIRU, t, "Biru hilang, cari ulang")
+            return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+
+        return self._cmd(t, cfg.laju_dekat * 0.6, cfg.kp_belok * self._biru_last_err * 0.5, "Tahan arah biru")
+
+    def _fase_tabrak_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        cfg = self.cfg
+        if (t - self._waktu_mulai_tabrak) >= cfg.durasi_tabrak:
+            self._pindah(State.SELESAI, t, "Misi selesai")
+            return self._cmd(t, 0.0, 0.0, self._catatan)
+
+        if scene.biru is not None:
+            self._heading_tabrak = vehicle.heading
+            belok = cfg.kp_belok * scene.biru.error_x
+        else:
+            belok = cfg.kp_heading * selisih_heading(self._heading_tabrak, vehicle.heading)
+        return self._cmd(t, cfg.laju_tabrak, belok, "Tabrak biru")
+

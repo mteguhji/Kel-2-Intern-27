@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Hasil foto runtime & log sementara
+foto/
+logs/
+*.tlog
+*.rlog
+
+# Konfigurasi lokal
+.env
