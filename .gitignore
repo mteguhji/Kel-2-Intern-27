@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 
+# Cache kompilasi kernel OpenVINO GPU
+.ov_cache/
+
 # Hasil foto runtime & log sementara
 foto/
 logs/

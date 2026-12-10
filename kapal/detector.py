@@ -1,5 +1,11 @@
 """Detektor YOLO teroptimasi (Direct OpenVINO tanpa PyTorch + fallback Ultralytics)
-serta tampilan visual minimal (hanya kotak deteksi dan FPS).
+serta tampilan preview minimal (hanya kotak deteksi dan FPS).
+
+Optimasi untuk Intel NUC i3 Gen 10:
+  - Tanpa import PyTorch/Ultralytics bila memakai model OpenVINO IR (.xml/.bin).
+  - Pre-alokasi buffer letterbox & tulis langsung ke input tensor OpenVINO (zero-copy).
+  - Aktifkan `CACHE_DIR` OpenVINO agar startup Intel UHD GPU berikutnya < 1 detik.
+  - Filter confidence lebih dulu sebelum argmax sehingga NMS jauh lebih ringan.
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ def buat_deteksi(
     lebar: int,
     tinggi: int,
 ) -> Detection:
-    """Bangun Detection dengan fitur ternormalisasi terhadap dimensi frame."""
+    """Bangun `Detection` dengan fitur posisi dan ukuran yang dinormalisasi terhadap frame."""
     cx = 0.5 * (x1 + x2)
     cy = 0.5 * (y1 + y2)
     half_w = 0.5 * lebar
@@ -59,7 +65,7 @@ def buat_deteksi(
 
 
 def _baca_names_yaml(metadata_path: Path) -> dict[int, str]:
-    """Parser sederhana `names:` dari metadata.yaml OpenVINO tanpa dependensi tambahan."""
+    """Parser ringan `names:` dari metadata.yaml OpenVINO tanpa butuh PyYAML."""
     if not metadata_path.exists():
         return {}
     names: dict[int, str] = {}
@@ -81,7 +87,7 @@ def _baca_names_yaml(metadata_path: Path) -> dict[int, str]:
 
 
 class _DirectOpenVINOEngine:
-    """Mesin inferensi OpenVINO murni (tanpa PyTorch/Ultralytics -> hemat RAM & CPU NUC)."""
+    """Mesin inferensi OpenVINO murni (hemat RAM, cepat, dan siap iGPU/CPU Intel NUC)."""
 
     def __init__(
         self,
@@ -92,19 +98,35 @@ class _DirectOpenVINOEngine:
     ) -> None:
         import openvino as ov
 
-        xml_path = model_path if model_path.is_file() else next(model_path.glob("*.xml"))
+        if model_path.is_file():
+            xml_path = model_path
+        else:
+            xml_path = next(model_path.glob("*.xml"), None)
+            if xml_path is None:
+                raise FileNotFoundError(f"File .xml OpenVINO tidak ditemukan di: {model_path}")
         bin_path = xml_path.with_suffix(".bin")
+        if not bin_path.exists():
+            raise FileNotFoundError(f"File bobot .bin tidak ditemukan: {bin_path}")
+
         self.names = _baca_names_yaml(xml_path.parent / "metadata.yaml")
 
         core = ov.Core()
+        # Cache kompilasi kernel GPU agar run ke-2 dan seterusnya di Intel NUC start < 1 detik
+        cache_dir = xml_path.parent / ".ov_cache"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            core.set_property({"CACHE_DIR": str(cache_dir)})
+        except Exception:
+            pass
+
         ov_model = core.read_model(model=str(xml_path), weights=str(bin_path))
 
-        # Baca ukuran input statis langsung dari graf OpenVINO ([1, 3, H, W]).
+        # Baca dimensi input statis langsung dari graf model ([1, 3, H, W])
         in_shape = ov_model.input(0).shape
         self.in_h = int(in_shape[2])
         self.in_w = int(in_shape[3])
 
-        # Pemetaan nama device konsisten: xpu/gpu -> Intel UHD GPU (fallback CPU/AUTO).
+        # Pemetaan nama device: xpu/gpu -> Intel UHD GPU (fallback otomatis ke CPU/AUTO)
         req = device.strip().upper()
         if req in ("XPU", "GPU", "INTEL:GPU"):
             target = "GPU"
@@ -125,49 +147,72 @@ class _DirectOpenVINOEngine:
 
         self.compiled = core.compile_model(ov_model, target, ov_cfg)
         self.request = self.compiled.create_infer_request()
-        self.device_aktif = target
         self.conf = float(conf)
         self.iou = float(iou)
 
-        # Pre-alokasi buffer agar tidak membuang alokasi memori berulang tiap frame.
-        self._input_buf = np.empty((1, 3, self.in_h, self.in_w), dtype=np.float32)
+        # Laporkan hardware eksekusi yang sebenarnya (bukan sekadar 'AUTO')
+        try:
+            exec_devs = self.compiled.get_property("EXECUTION_DEVICES")
+            self.device_aktif = ",".join(exec_devs) if isinstance(exec_devs, (list, tuple)) else str(exec_devs)
+        except Exception:
+            self.device_aktif = target
+
+        # Pre-alokasi seluruh buffer agar tidak ada alokasi array berulang tiap frame
+        self._letterbox_buf = np.full((self.in_h, self.in_w, 3), 114, dtype=np.uint8)
+        self._rgb_buf = np.empty((self.in_h, self.in_w, 3), dtype=np.uint8)
+        self._last_hw: tuple[int, int] | None = None
+
+        in_tensor_data = self.request.get_input_tensor(0).data
+        self._direct_tensor = bool(
+            in_tensor_data.shape == (1, 3, self.in_h, self.in_w)
+            and in_tensor_data.dtype == np.float32
+            and in_tensor_data.flags.writeable
+        )
+        self._input_buf = (
+            in_tensor_data
+            if self._direct_tensor
+            else np.empty((1, 3, self.in_h, self.in_w), dtype=np.float32)
+        )
+        self._scale_f32 = np.float32(1.0 / 255.0)
 
     def _preprocess(self, frame: np.ndarray) -> tuple[float, float, float]:
-        """Letterbox OpenCV cepat -> NCHW RGB float32 [0..1] di dalam buffer pre-alokasi."""
+        """Letterbox zero-allocation -> NCHW RGB float32 [0..1] langsung ke buffer input."""
         h, w = frame.shape[:2]
+        if self._last_hw != (h, w):
+            self._letterbox_buf.fill(114)
+            self._last_hw = (h, w)
+
         scale = min(self.in_w / w, self.in_h / h)
         new_w = int(round(w * scale))
         new_h = int(round(h * scale))
-        pad_x = (self.in_w - new_w) * 0.5
-        pad_y = (self.in_h - new_h) * 0.5
+        top = int(round((self.in_h - new_h) * 0.5 - 0.1))
+        left = int(round((self.in_w - new_w) * 0.5 - 0.1))
 
-        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        top = int(round(pad_y - 0.1))
-        bottom = int(round(pad_y + 0.1))
-        left = int(round(pad_x - 0.1))
-        right = int(round(pad_x + 0.1))
-        padded = cv2.copyMakeBorder(
-            resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
-        )
+        # Resize langsung ke area tengah kanvas letterbox (tanpa copyMakeBorder tambahan)
+        roi = self._letterbox_buf[top : top + new_h, left : left + new_w]
+        cv2.resize(frame, (new_w, new_h), dst=roi, interpolation=cv2.INTER_LINEAR)
 
-        # BGR -> RGB, HWC -> CHW, normalisasi [0..1] langsung ke buffer.
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        np.multiply(rgb.transpose(2, 0, 1), 1.0 / 255.0, out=self._input_buf[0], casting="unsafe")
+        # BGR -> RGB -> CHW float32 [0..1] langsung ke tensor input OpenVINO
+        cv2.cvtColor(self._letterbox_buf, cv2.COLOR_BGR2RGB, dst=self._rgb_buf)
+        np.multiply(self._rgb_buf.transpose(2, 0, 1), self._scale_f32, out=self._input_buf[0], casting="unsafe")
         return scale, float(left), float(top)
 
     def predict_raw(self, frame: np.ndarray) -> list[tuple[int, float, float, float, float, float]]:
-        """Kembalikan daftar `(cls_id, conf, x1, y1, x2, y2)` dalam piksel frame asli."""
+        """Jalankan inferensi dan kembalikan `(cls_id, conf, x1, y1, x2, y2)` dalam piksel frame."""
         h, w = frame.shape[:2]
         scale, pad_x, pad_y = self._preprocess(frame)
 
-        out = self.request.infer({0: self._input_buf})
-        raw = next(iter(out.values()))
+        if self._direct_tensor:
+            self.request.infer()
+            raw = self.request.get_output_tensor(0).data
+        else:
+            out = self.request.infer({0: self._input_buf})
+            raw = next(iter(out.values()))
 
-        # Kasus 1: output end2end [1, N, 6] -> (x1, y1, x2, y2, conf, cls_id)
+        # Format 1: output end2end [1, N, 6] -> (x1, y1, x2, y2, conf, cls_id)
         if raw.ndim == 3 and raw.shape[2] == 6:
             preds = raw[0]
-            mask = preds[:, 4] >= self.conf
-            preds = preds[mask]
+            preds = preds[preds[:, 4] >= self.conf]
             hasil: list[tuple[int, float, float, float, float, float]] = []
             for row in preds:
                 x1 = float(np.clip((row[0] - pad_x) / scale, 0.0, w))
@@ -177,30 +222,29 @@ class _DirectOpenVINOEngine:
                 hasil.append((int(row[5]), float(row[4]), x1, y1, x2, y2))
             return hasil
 
-        # Kasus 2: output standar YOLO [1, 4 + nc, N] -> transpose ke [N, 4 + nc]
+        # Format 2: output standar YOLO [1, 4 + nc, N] -> transpose ke [N, 4 + nc]
         preds = raw[0]
         if preds.shape[0] < preds.shape[1]:
             preds = preds.T
 
         scores = preds[:, 4:]
-        cls_ids = np.argmax(scores, axis=1)
-        confs = scores[np.arange(scores.shape[0]), cls_ids]
-
+        # Filter confidence dulu agar argmax hanya dijalankan pada baris yang lolos
+        confs = scores.max(axis=1)
         keep = confs >= self.conf
         if not np.any(keep):
             return []
 
         boxes_xywh = preds[keep, :4]
         confs_f = confs[keep]
-        cls_f = cls_ids[keep]
+        cls_f = np.argmax(scores[keep], axis=1)
 
-        # Konversi cx, cy, bw, bh -> x1, y1, bw, bh pada skala frame asli untuk NMSBoxes.
-        bx1 = (boxes_xywh[:, 0] - 0.5 * boxes_xywh[:, 2] - pad_x) / scale
-        by1 = (boxes_xywh[:, 1] - 0.5 * boxes_xywh[:, 3] - pad_y) / scale
-        bw = boxes_xywh[:, 2] / scale
-        bh = boxes_xywh[:, 3] / scale
+        inv_scale = 1.0 / scale
+        bx1 = (boxes_xywh[:, 0] - 0.5 * boxes_xywh[:, 2] - pad_x) * inv_scale
+        by1 = (boxes_xywh[:, 1] - 0.5 * boxes_xywh[:, 3] - pad_y) * inv_scale
+        bw = boxes_xywh[:, 2] * inv_scale
+        bh = boxes_xywh[:, 3] * inv_scale
 
-        # Offset per kelas agar NMS tidak menekan objek beda warna yang bertumpuk.
+        # Offset per kelas agar NMS tidak menghapus dua objek berbeda warna yang bertumpuk
         max_dim = float(max(w, h))
         offsets = cls_f.astype(np.float32) * max_dim
         nms_boxes = np.column_stack((bx1 + offsets, by1 + offsets, bw, bh)).tolist()
@@ -225,7 +269,6 @@ class _UltralyticsEngine:
         import torch
         from ultralytics import YOLO
 
-        # Jika user pakai default 'xpu' dengan model non-OpenVINO, arahkan otomatis ke CUDA/CPU.
         resolved_device = device
         if str(device).lower().startswith("xpu"):
             resolved_device = "0" if torch.cuda.is_available() else "cpu"
@@ -303,7 +346,7 @@ class FastDetector:
             self._engine.predict_raw(dummy)
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
-        """Jalankan inferensi dan kembalikan daftar `Detection` yang lolos filter."""
+        """Jalankan inferensi dan kembalikan daftar `Detection` yang lolos filter luas & kelas."""
         tinggi, lebar = frame.shape[:2]
         t0 = time.perf_counter()
         raw_boxes = self._engine.predict_raw(frame)
@@ -330,10 +373,11 @@ def gambar_deteksi_minimal(
     frame: np.ndarray,
     detections: Sequence[Detection],
     fps: float,
+    latency_ms: float | None = None,
 ) -> np.ndarray:
-    """Tampilan super ringan: HANYA bounding box hasil deteksi dan FPS.
+    """Tampilan super ringan: HANYA bounding box hasil deteksi dan FPS (+ ms inferensi).
 
-    Tanpa garis tengah, tanpa garis batas Y, tanpa panel teks status di kiri.
+    Tanpa garis tengah, tanpa garis batas Y, dan tanpa panel teks status di kiri.
     """
     canvas = frame.copy()
     for det in detections:
@@ -354,12 +398,13 @@ def gambar_deteksi_minimal(
             2,
         )
 
+    teks_fps = f"FPS: {fps:.1f}" if latency_ms is None else f"FPS: {fps:.1f} | {latency_ms:.0f}ms"
     cv2.putText(
         canvas,
-        f"FPS: {fps:.1f}",
+        teks_fps,
         (10, 28),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
+        0.75,
         (0, 255, 0),
         2,
     )

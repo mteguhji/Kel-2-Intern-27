@@ -104,7 +104,7 @@ class BuoyTracker:
                 det = detections[det_idx]
                 trk = tracks_kelas[tid]
                 dt = t - trk.last_seen_t
-                if dt > 1e-4:
+                if dt >= 0.01:
                     trk.vx = 0.6 * trk.vx + 0.4 * ((det.cx - trk.last_cx) / dt)
                     trk.vy = 0.6 * trk.vy + 0.4 * ((det.cy - trk.last_cy) / dt)
                 trk.last_cx = det.cx
@@ -178,16 +178,6 @@ class GateEstimator:
                 if dy > cfg.beda_y2_maks:
                     continue
 
-                if cocok_terkunci:
-                    return Gate(
-                        hijau=h,
-                        merah=m,
-                        error_x=0.5 * (h.error_x + m.error_x),
-                        lebar_ratio=lebar_ratio,
-                        y2_max_ratio=max(h.y2_ratio, m.y2_ratio),
-                        area_ratio=0.5 * (h.area_ratio + m.area_ratio),
-                    )
-
                 min_y2 = min(h.y2_ratio, m.y2_ratio)
                 avg_y2 = 0.5 * (h.y2_ratio + m.y2_ratio)
                 x_kiri, x_kanan = (h.cx, m.cx) if h.cx < m.cx else (m.cx, h.cx)
@@ -202,6 +192,7 @@ class GateEstimator:
                     - 0.8 * dy
                     - 0.03 * (a_max / a_min)
                     - (0.35 if terhalang else 0.0)
+                    + (0.20 if cocok_terkunci else 0.0)
                 )
                 kandidat.append((skor, h, m, lebar_ratio))
 
@@ -277,6 +268,8 @@ class GateCounter:
         self._id_ganti_sejak: float | None = None
         self._hijau_dekat_t: float | None = None
         self._merah_dekat_t: float | None = None
+        self._hijau_dekat_streak = 0
+        self._merah_dekat_streak = 0
         self._hijau_keluar_t: float | None = None
         self._merah_keluar_t: float | None = None
 
@@ -305,6 +298,8 @@ class GateCounter:
         self._id_ganti_sejak = None
         self._hijau_dekat_t = None
         self._merah_dekat_t = None
+        self._hijau_dekat_streak = 0
+        self._merah_dekat_streak = 0
         self._hijau_keluar_t = None
         self._merah_keluar_t = None
 
@@ -374,26 +369,38 @@ class GateCounter:
             if self._merah_dekat_t is not None and (t - self._merah_dekat_t) > jendela * 2:
                 self._merah_dekat_t = self._merah_keluar_t = None
 
-        # Lapis 1: catat kedekatan dan keluarnya masing-masing sisi (tahan kapal miring)
+        # Lapis 1: catat kedekatan dan keluarnya masing-masing sisi (tahan kapal miring & anti-flicker 1 frame)
         if hijau is not None and hijau.y2_ratio >= y_batas:
-            self._hijau_dekat_t = t
-            self._hijau_keluar_t = None
-        elif hijau is None and self._hijau_dekat_t is not None and self._hijau_keluar_t is None:
-            if (t - self._hijau_dekat_t) <= jendela:
-                self._hijau_keluar_t = t
+            self._hijau_dekat_streak += 1
+            if self._hijau_dekat_streak >= 2:
+                self._hijau_dekat_t = t
+                self._hijau_keluar_t = None
+        else:
+            self._hijau_dekat_streak = 0
+            if hijau is None and self._hijau_dekat_t is not None and self._hijau_keluar_t is None:
+                if (t - self._hijau_dekat_t) <= jendela:
+                    self._hijau_keluar_t = t
 
         if merah is not None and merah.y2_ratio >= y_batas:
-            self._merah_dekat_t = t
-            self._merah_keluar_t = None
-        elif merah is None and self._merah_dekat_t is not None and self._merah_keluar_t is None:
-            if (t - self._merah_dekat_t) <= jendela:
-                self._merah_keluar_t = t
+            self._merah_dekat_streak += 1
+            if self._merah_dekat_streak >= 2:
+                self._merah_dekat_t = t
+                self._merah_keluar_t = None
+        else:
+            self._merah_dekat_streak = 0
+            if merah is None and self._merah_dekat_t is not None and self._merah_keluar_t is None:
+                if (t - self._merah_dekat_t) <= jendela:
+                    self._merah_keluar_t = t
 
         gate = scene.gate
         if gate is not None:
-            if gate.hijau.track_id is not None and gate.merah.track_id is not None:
-                pair_now = (gate.hijau.track_id, gate.merah.track_id)
-                if self._locked_pair is None:
+            pair_now = (
+                (gate.hijau.track_id, gate.merah.track_id)
+                if gate.hijau.track_id is not None and gate.merah.track_id is not None
+                else None
+            )
+            if pair_now is not None:
+                if not self._armed or self._locked_pair is None:
                     self._locked_pair = pair_now
                     self._locked_last_seen_t = t
                 elif pair_now == self._locked_pair:
@@ -401,6 +408,9 @@ class GateCounter:
 
             sisi_dekat = gate.hijau.y2_ratio >= y_batas or gate.merah.y2_ratio >= y_batas
             if sisi_dekat and gate.lebar_ratio >= cfg.lebar_dekat:
+                if not self._armed and pair_now is not None:
+                    self._locked_pair = pair_now
+                    self._locked_last_seen_t = t
                 self._armed = True
                 if gate.area_ratio > self._peak_area:
                     self._peak_area = gate.area_ratio

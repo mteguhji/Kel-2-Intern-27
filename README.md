@@ -55,11 +55,11 @@ flowchart LR
 | [main.py](main.py) | `AutonomousBoatRunner` | Entry point, orkestrator utama, & CLI |
 | [kapal/config.py](kapal/config.py) | `Config` | Pusat seluruh parameter koneksi, batas aman, kamera, deteksi, & misi |
 | [kapal/models.py](kapal/models.py) | `State`, `Detection`, `Gate`, `Scene`, `VehicleState`, `Command`, `MissionStatus` | Kontrak data ringan (`@dataclass(slots=True)`) |
-| [kapal/camera.py](kapal/camera.py) | `ThreadedCamera`, `FrameEnhancer` | Grabber thread zero-lag untuk webcam live, sinkronisasi `--speed` untuk video, & CLAHE ringan opsional (`--enhance`) |
-| [kapal/detector.py](kapal/detector.py) | `FastDetector`, `gambar_deteksi_minimal()` | **Direct OpenVINO** tanpa PyTorch/Ultralytics + tampilan minimal (hanya kotak deteksi & FPS) |
-| [kapal/tracker.py](kapal/tracker.py) | `BuoyTracker`, `GateEstimator`, `GateCounter` | Pelabelan ID bola berbasis `last_pixel`, filter kemiringan `<= 30%`, penguncian pasangan `(hijau#id, merah#id)`, & penghitung 3 gerbang |
-| [kapal/mission.py](kapal/mission.py) | `MissionController` | State machine lengkap + kontroler proporsional dengan EMA smoothing & deadzone |
-| [kapal/vehicle.py](kapal/vehicle.py) | `VehicleController` | Komunikasi MAVLink non-blocking (reader thread, sender 10 Hz, GCS heartbeat, deadman `0,5 s`, `amankan()`) |
+| [kapal/camera.py](kapal/camera.py) | `ThreadedCamera`, `FrameEnhancer` | Grabber thread berbasis `Condition` (0 ms polling) untuk webcam live 30 FPS, sinkronisasi `--speed` untuk video, & CLAHE opsional (`--enhance`) |
+| [kapal/detector.py](kapal/detector.py) | `FastDetector`, `gambar_deteksi_minimal()` | **Direct OpenVINO** zero-copy + `.ov_cache` (tanpa PyTorch/Ultralytics) + tampilan minimal (kotak deteksi, FPS, & ms inferensi) |
+| [kapal/tracker.py](kapal/tracker.py) | `BuoyTracker`, `GateEstimator`, `GateCounter` | Pelabelan ID bola berbasis `last_pixel`, filter kemiringan `<= 30%`, kunci pasangan histeresis, anti-flicker 2 frame, & penghitung 3 gerbang |
+| [kapal/mission.py](kapal/mission.py) | `MissionController` | State machine lengkap + kontroler proporsional dengan EMA & debouncing adaptif-`dt` (stabil di 12, 20, maupun 30+ FPS) |
+| [kapal/vehicle.py](kapal/vehicle.py) | `VehicleController` | Komunikasi MAVLink non-blocking (reader thread, sender `mavlink_hz` terpisah dari `loop_hz`, GCS heartbeat, deadman `0,5 s`, `amankan()`) |
 | [best_openvino_model/](best_openvino_model/) | `YOLO26n` (6 kelas) | Model OpenVINO IR (`best.xml`, `best.bin` 9,2 MB, `metadata.yaml`: `Ball Black`, `Ball_Blue`, `Ball_Green`, `Ball_Red`, `Blue_Box`, `Yellow_Box`) |
 | [requirements.txt](requirements.txt) | — | 5 paket ringan untuk NUC (tanpa PyTorch/Ultralytics) |
 
@@ -125,6 +125,12 @@ python3 main.py --camera 0 --mirror --river-only --show
 # 4. Tes koneksi Pixhawk tanpa arm/gerak
 python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --dry-run
 
-# 5. Tes kamera & deteksi murni tanpa SITL/Pixhawk
-python3 main.py --camera 0 --no-mavlink --show
+# 5. Benchmark FPS & latensi inferensi maksimum tanpa sleep (--loop-hz 0)
+python3 main.py --camera 0 --device xpu --loop-hz 0 --no-mavlink --show
+
+# 6. Tes kamera & deteksi murni tanpa SITL/Pixhawk (bandingkan --device xpu vs --device cpu)
+python3 main.py --camera 0 --device cpu --loop-hz 0 --no-mavlink --show
 ```
+
+> **Catatan FPS di NUC:** `loop_hz` (default `30 Hz`, `0` = tanpa batas) dan `mavlink_hz` (default `12 Hz`) sudah dipisah. Jika FPS masih mentok di 10–15 FPS saat ruangan gelap, cek apakah webcam menurunkan FPS lewat auto-exposure (`v4l2-ctl -d /dev/video0 -c exposure_dynamic_framerate=0`).
+

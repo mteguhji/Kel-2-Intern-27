@@ -1,11 +1,19 @@
-"""Pengendali komunikasi MAVLink non-blocking (reader thread, sender 10 Hz, deadman 0,5 s)."""
+"""Pengendali komunikasi MAVLink non-blocking (reader thread, sender `mavlink_hz`, deadman 0,5 s).
+
+Tanggung jawab modul ini:
+  1. Membaca telemetri ArduPilot (heartbeat, posisi, heading, GPS, EKF) di thread terpisah.
+  2. Mengirim heartbeat GCS (1 Hz) dan perintah kecepatan + yaw_rate di thread terpisah
+     pada laju tetap `cfg.mavlink_hz` (tidak ikut naik saat FPS kamera/YOLO dinaikkan).
+  3. Menghentikan kapal otomatis jika perintah baru terlambat > `deadman_timeout`
+     atau jika operator mengambil alih lewat RC (mode keluar dari GUIDED / disarm).
+"""
 
 from __future__ import annotations
 
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from pymavlink import mavutil
 
@@ -13,11 +21,12 @@ from .config import Config
 from .models import Command, VehicleState
 
 mavlink = mavutil.mavlink
+# Bitmask MAVLink: hanya aktifkan vx (maju) dan yaw_rate (kecepatan belok) pada BODY_NED.
 MASK_KECEPATAN_DAN_YAW_RATE = 1511
 
 
 class VehicleError(Exception):
-    """Error komunikasi atau keselamatan kapal."""
+    """Error komunikasi MAVLink atau pelanggaran keselamatan kapal."""
 
 
 class VehicleController:
@@ -33,7 +42,7 @@ class VehicleController:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._ack_cond = threading.Condition(self._lock)
-        self._last_ack: tuple[int, int, float] | None = None
+        self._acks: dict[int, tuple[int, float]] = {}
 
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
@@ -52,6 +61,7 @@ class VehicleController:
         self._lat = 0.0
         self._lon = 0.0
         self._heading = 0.0
+        self._ada_attitude = False
         self._groundspeed = 0.0
         self._yaw_rate = 0.0
         self._gps_fix = 0
@@ -77,11 +87,13 @@ class VehicleController:
         with self._lock:
             return self._alasan_putus
 
-    # -------------------------------------------------------------- Siklus hidup
+    # -------------------------------------------------------------- Siklus Hidup
 
     def start(self, timeout: float = 15.0) -> None:
+        """Buka koneksi MAVLink, tunggu heartbeat ArduPilot, lalu jalankan thread I/O."""
         if self._started:
             return
+
         if self._external_mav is not None:
             self.mav = self._external_mav
         else:
@@ -112,6 +124,7 @@ class VehicleController:
             pass
 
     def stop(self) -> None:
+        """Hentikan thread I/O dan tutup koneksi MAVLink dengan rapi."""
         self._stop_event.set()
         if self._sender_thread and self._sender_thread.is_alive():
             self._sender_thread.join(timeout=1.5)
@@ -129,6 +142,7 @@ class VehicleController:
             self._terputus = True
             if not self._alasan_putus:
                 self._alasan_putus = "Koneksi MAVLink terputus."
+            self._ack_cond.notify_all()
 
     def _tunggu_heartbeat(self, timeout: float) -> None:
         batas = time.monotonic() + timeout
@@ -165,23 +179,26 @@ class VehicleController:
         with self._lock:
             if nama == "HEARTBEAT" and msg.get_srcComponent() == self.compid:
                 self._catat_heartbeat(msg)
+            elif nama == "ATTITUDE":
+                # Prioritaskan heading halus (float) dari ATTITUDE
+                self._heading = math.degrees(float(msg.yaw)) % 360.0
+                self._yaw_rate = math.degrees(float(msg.yawspeed))
+                self._ada_attitude = True
             elif nama == "GLOBAL_POSITION_INT":
                 self._lat = msg.lat / 1e7
                 self._lon = msg.lon / 1e7
-                if hasattr(msg, "hdg") and msg.hdg != 65535:
+                if not self._ada_attitude and hasattr(msg, "hdg") and msg.hdg != 65535:
                     self._heading = (msg.hdg / 100.0) % 360.0
             elif nama == "VFR_HUD":
                 self._groundspeed = float(msg.groundspeed)
-                self._heading = float(msg.heading) % 360.0
-            elif nama == "ATTITUDE":
-                self._heading = math.degrees(float(msg.yaw)) % 360.0
-                self._yaw_rate = math.degrees(float(msg.yawspeed))
+                if not self._ada_attitude:
+                    self._heading = float(msg.heading) % 360.0
             elif nama == "GPS_RAW_INT":
                 self._gps_fix = int(msg.fix_type)
             elif nama == "EKF_STATUS_REPORT":
                 self._ekf_ok = bool(int(msg.flags) & 0x01)
             elif nama == "COMMAND_ACK":
-                self._last_ack = (int(msg.command), int(msg.result), time.monotonic())
+                self._acks[int(msg.command)] = (int(msg.result), time.monotonic())
                 self._ack_cond.notify_all()
 
     def _reader_loop(self) -> None:
@@ -192,6 +209,7 @@ class VehicleController:
                 with self._lock:
                     self._terputus = True
                     self._alasan_putus = f"Error baca MAVLink: {exc}"
+                    self._ack_cond.notify_all()
                 break
             if msg is not None:
                 self._proses_pesan(msg)
@@ -199,6 +217,7 @@ class VehicleController:
                 if (time.monotonic() - self._heartbeat_terakhir) > self.cfg.batas_heartbeat:
                     self._terputus = True
                     self._alasan_putus = "Heartbeat autopilot berhenti."
+                    self._ack_cond.notify_all()
 
     def _kirim_gcs_heartbeat(self) -> None:
         with self._send_lock:
@@ -222,7 +241,8 @@ class VehicleController:
             )
 
     def _sender_loop(self) -> None:
-        periode = 1.0 / max(self.cfg.loop_hz, 1.0)
+        """Kirim heartbeat GCS (1 Hz) & setpoint kecepatan pada laju tetap `mavlink_hz`."""
+        periode = 1.0 / max(self.cfg.mavlink_hz, 1.0)
         while not self._stop_event.is_set():
             now = time.monotonic()
             with self._lock:
@@ -252,6 +272,7 @@ class VehicleController:
                     if cmd is not None and umur <= self.cfg.deadman_timeout:
                         self._kirim_kecepatan(cmd.maju, cmd.belok)
                     else:
+                        # Deadman switch: perintah basi atau belum ada -> kirim 0 agar kapal berhenti
                         self._kirim_kecepatan(0.0, 0.0)
                 except Exception:
                     self._tandai_terputus()
@@ -262,6 +283,7 @@ class VehicleController:
     # ------------------------------------------------------------ API Publik
 
     def get_state(self) -> VehicleState:
+        """Ambil snapshot telemetri terbaru secara instan (non-blocking)."""
         now = time.monotonic()
         with self._lock:
             return VehicleState(
@@ -279,6 +301,7 @@ class VehicleController:
             )
 
     def set_cmd(self, cmd: Command) -> None:
+        """Perbarui perintah gerak terbaru; divalidasi dari NaN/Inf."""
         if not math.isfinite(cmd.maju) or not math.isfinite(cmd.belok):
             raise VehicleError(f"Command tidak valid: {cmd}")
         with self._lock:
@@ -294,9 +317,12 @@ class VehicleController:
             batas = t_kirim + 1.0
             with self._lock:
                 while True:
-                    if self._last_ack and self._last_ack[0] == perintah and self._last_ack[2] >= t_kirim:
-                        if self._last_ack[1] != mavlink.MAV_RESULT_ACCEPTED:
-                            raise VehicleError(f"Perintah {perintah} ditolak (kode={self._last_ack[1]}).")
+                    if self._terputus:
+                        raise VehicleError(self._alasan_putus or "Koneksi putus saat menunggu ACK.")
+                    ack = self._acks.get(perintah)
+                    if ack is not None and ack[1] >= t_kirim:
+                        if ack[0] != mavlink.MAV_RESULT_ACCEPTED:
+                            raise VehicleError(f"Perintah {perintah} ditolak (kode={ack[0]}).")
                         return
                     sisa = batas - time.monotonic()
                     if sisa <= 0:
@@ -315,7 +341,7 @@ class VehicleController:
         ):
             self._perintah(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, interval_us, percobaan=2)
 
-    def _tunggu(self, syarat, timeout: float, pesan: str) -> None:
+    def _tunggu(self, syarat: Callable[[], bool], timeout: float, pesan: str) -> None:
         batas = time.monotonic() + timeout
         while time.monotonic() < batas:
             with self._lock:
@@ -327,13 +353,16 @@ class VehicleController:
         raise VehicleError(pesan)
 
     def set_mode(self, nama: str, timeout: float = 5.0) -> None:
-        nomor = self.mav.mode_mapping().get(nama)
+        """Ubah mode ArduPilot (misalnya 'GUIDED' atau 'HOLD') dan tunggu konfirmasi."""
+        mapping = self.mav.mode_mapping() or {}
+        nomor = mapping.get(nama)
         if nomor is None:
             raise VehicleError(f"Mode {nama} tidak dikenal.")
         self._perintah(mavlink.MAV_CMD_DO_SET_MODE, mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, nomor)
         self._tunggu(lambda: self._mode == nama, timeout, f"Gagal pindah mode {nama}.")
 
     def pastikan_armed(self, timeout: float = 60.0) -> None:
+        """Arm kapal dan aktifkan pengiriman setpoint bila sedang di mode GUIDED."""
         if self.get_state().armed:
             with self._lock:
                 self._armed_oleh_program = True
@@ -343,6 +372,8 @@ class VehicleController:
 
         batas = time.monotonic() + timeout
         while True:
+            if self.terputus:
+                raise VehicleError(self.alasan_putus or "Koneksi putus saat arming.")
             try:
                 self._perintah(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
                 break
@@ -357,7 +388,7 @@ class VehicleController:
             self._operator_ambil_alih = False
 
     def amankan(self) -> None:
-        """Hentikan kapal (HOLD + disarm) hanya jika program masih memegang kendali."""
+        """Hentikan kapal (kecepatan 0 -> HOLD -> disarm) bila program masih memegang kendali."""
         with self._lock:
             berhenti = (
                 self._terputus
@@ -383,4 +414,3 @@ class VehicleController:
             self._tunggu(lambda: not self._armed, 3.0, "Gagal disarm.")
         except VehicleError:
             pass
-

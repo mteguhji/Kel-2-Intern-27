@@ -1,17 +1,22 @@
 """Entry point sistem otonom kapal Kel-2-Intern-27 (ringan, OOP, siap Intel NUC i3 Gen 10).
 
+Alur eksekusi per iterasi:
+  1. Cek keselamatan MAVLink (operator ambil alih / disarm / heartbeat putus).
+  2. Baca frame terbaru dari kamera (`ThreadedCamera`).
+  3. Deteksi objek dengan OpenVINO (`FastDetector`) + beri ID (`BuoyTracker`).
+  4. Bentuk `Scene` gerbang & target (`GateEstimator`) -> hitung perintah (`MissionController`).
+  5. Simpan foto box kuning bila diminta, kirim perintah ke `VehicleController` (laju tetap
+     `mavlink_hz`), lalu tampilkan preview minimal bila `--show` aktif.
+
 Contoh pemakaian:
-    # Di NUC kapal (headless, tanpa tampilan GUI agar FPS maksimal)
+    # Di NUC kapal (headless, tanpa GUI agar FPS maksimal)
     python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0
 
-    # Tes di SITL + tampilkan hanya hasil deteksi & FPS
+    # Benchmark FPS & latensi inferensi OpenVINO tanpa batas sleep (`--loop-hz 0`)
+    python3 main.py --camera 0 --device xpu --loop-hz 0 --no-mavlink --show
+
+    # Tes di SITL + preview minimal (hanya kotak deteksi & FPS)
     python3 main.py --camera 0 --show
-
-    # Fokus 3 gerbang river saja
-    python3 main.py --camera 0 --mirror --river-only --show
-
-    # Tes deteksi + misi murni tanpa menyambungkan SITL/Pixhawk
-    python3 main.py --camera 0 --no-mavlink --show
 """
 
 from __future__ import annotations
@@ -21,11 +26,12 @@ from datetime import datetime
 from pathlib import Path
 import sys
 import time
+from typing import Sequence
 
 import cv2
 import numpy as np
 
-# Pastikan folder root repo selalu ada di sys.path saat dijalankan dari mana saja
+# Pastikan folder root repo selalu ada di sys.path saat dijalankan dari folder mana saja
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -34,7 +40,7 @@ from kapal.camera import ThreadedCamera  # noqa: E402
 from kapal.config import Config  # noqa: E402
 from kapal.detector import FastDetector, gambar_deteksi_minimal  # noqa: E402
 from kapal.mission import MissionController  # noqa: E402
-from kapal.models import Command, State, VehicleState  # noqa: E402
+from kapal.models import Command, Detection, MissionStatus, State, VehicleState  # noqa: E402
 from kapal.tracker import BuoyTracker, GateEstimator  # noqa: E402
 from kapal.vehicle import VehicleController, VehicleError  # noqa: E402
 
@@ -63,6 +69,18 @@ class AutonomousBoatRunner:
         self.estimator = GateEstimator(cfg)
         self.mission = MissionController(cfg)
 
+        # Statistik performa loop & inferensi
+        self._frame_count = 0
+        self._total_infer_ms = 0.0
+        self._fps_smooth = 0.0
+        self._infer_ms_smooth = 0.0
+        self._prev_perf = 0.0
+        self._last_perf_log_t = 0.0
+        self._run_t0 = 0.0
+        self._prev_log_key: tuple[State, int] | None = None
+
+    # --------------------------------------------------------- Setup & Helper
+
     def _konfirmasi_kapal_asli(self) -> None:
         if self.no_confirm or not self.cfg.konfirmasi_gerak or self.cfg.alamat.startswith("tcp:"):
             return
@@ -76,7 +94,8 @@ class AutonomousBoatRunner:
         path = self.cfg.foto_dir / f"kuning_{stamp}.jpg"
         return path if cv2.imwrite(str(path), frame) else None
 
-    def _dummy_vehicle(self, t: float) -> VehicleState:
+    @staticmethod
+    def _dummy_vehicle(t: float) -> VehicleState:
         return VehicleState(
             t=t,
             mode="GUIDED",
@@ -93,24 +112,29 @@ class AutonomousBoatRunner:
 
     def _setup(self) -> None:
         self.detector = FastDetector(self.cfg, warmup_frames=2)
-        print(f"Detektor siap: {self.detector.backend_name}")
+        loop_info = "tanpa batas" if self.cfg.loop_hz <= 0 else f"{self.cfg.loop_hz:.0f} Hz"
+        print(
+            f"Detektor siap: {self.detector.backend_name} "
+            f"| loop visi={loop_info} | MAVLink={self.cfg.mavlink_hz:.0f} Hz"
+        )
 
         self.camera = ThreadedCamera(
             source=self.cfg.kamera,
             width=self.cfg.lebar,
             height=self.cfg.tinggi,
+            fps=self.cfg.fps_kamera,
             fourcc=self.cfg.fourcc,
             mirror=self.cfg.mirror,
             enhance=self.cfg.enhance_webcam,
             start_time_sec=self.cfg.video_start_sec,
             video_speed=self.cfg.video_speed,
         )
-        # Pastikan kamera mampu membaca frame awal sebelum arm
+        # Pastikan kamera mampu membaca frame awal sebelum arming kapal
         for _ in range(3):
             ok, frame, _ = self.camera.read(wait_timeout=1.5)
             if not ok or frame is None:
                 raise RuntimeError("Kamera gagal membaca frame awal.")
-        print(f"Kamera siap: source={self.camera.source}, live={self.camera.is_live}")
+        print(f"Kamera siap: source={self.camera.source}, live={self.camera.is_live}, fps={self.camera.fps:.0f}")
 
         if not self.no_mavlink:
             self.vehicle = VehicleController(self.cfg)
@@ -123,33 +147,110 @@ class AutonomousBoatRunner:
                 self.vehicle.pastikan_armed(timeout=60.0)
                 print("Kapal ARMED di mode GUIDED. Misi berjalan (Ctrl+C untuk berhenti).")
 
+    # ------------------------------------------------------ Tahapan Per Frame
+
+    def _cek_kendali_kapal(self, t_now: float) -> tuple[bool, VehicleState]:
+        """Ambil state MAVLink & pastikan program masih boleh mengendalikan kapal."""
+        if self.vehicle is None:
+            return True, self._dummy_vehicle(t_now)
+
+        veh = self.vehicle.get_state()
+        if not self.dry_run and (
+            self.vehicle.operator_ambil_alih or veh.mode != "GUIDED" or not veh.armed
+        ):
+            print(f"Operator ambil alih / disarm (mode={veh.mode}). Program berhenti.")
+            return False, veh
+
+        if self.vehicle.terputus or veh.umur_heartbeat > self.cfg.batas_heartbeat:
+            raise VehicleError(self.vehicle.alasan_putus or "Heartbeat autopilot putus.")
+        return True, veh
+
+    def _proses_frame(
+        self,
+        frame: np.ndarray,
+        t_frame: float,
+        veh: VehicleState,
+    ) -> tuple[list[Detection], Command, MissionStatus]:
+        """Jalankan pipeline visi -> tracker -> estimator gerbang -> state machine misi."""
+        assert self.detector is not None
+        raw_dets = self.detector.detect(frame)
+        dets = self.tracker.update(raw_dets, t_frame)
+        scene = self.estimator.bangun_scene(
+            dets,
+            t_frame,
+            kunci_pasangan=self.mission.locked_pair,
+            abaikan_ids=self.mission.passed_ids,
+        )
+        cmd, status = self.mission.step(scene, veh, t_frame)
+
+        # Catat metrik latensi inferensi
+        lat_ms = self.detector.last_latency_ms
+        self._frame_count += 1
+        self._total_infer_ms += lat_ms
+        self._infer_ms_smooth = lat_ms if self._infer_ms_smooth == 0.0 else (0.9 * self._infer_ms_smooth + 0.1 * lat_ms)
+        return dets, cmd, status
+
+    def _cetak_status_bila_berubah(self, status: MissionStatus) -> None:
+        log_key = (status.state, status.gerbang_dilewati)
+        if log_key != self._prev_log_key:
+            print(f"[{status.state.value}] gerbang={status.gerbang_dilewati}/{self.cfg.n_gerbang} | {status.catatan}")
+            self._prev_log_key = log_key
+
+    def _tampilkan_preview(self, frame: np.ndarray, dets: Sequence[Detection]) -> bool:
+        """Tampilkan jendela minimal (hanya kotak deteksi + FPS/ms) dan log performa tiap 1 detik."""
+        now_perf = time.perf_counter()
+        dt = max(now_perf - self._prev_perf, 1e-6)
+        self._prev_perf = now_perf
+        fps_inst = 1.0 / dt
+        self._fps_smooth = fps_inst if self._fps_smooth == 0.0 else (0.9 * self._fps_smooth + 0.1 * fps_inst)
+
+        if (now_perf - self._last_perf_log_t) >= 1.0 and self._infer_ms_smooth > 0.0:
+            self._last_perf_log_t = now_perf
+            maks_fps = 1000.0 / self._infer_ms_smooth
+            print(
+                f"[PERF] loop={self._fps_smooth:.1f} FPS | "
+                f"inferensi={self._infer_ms_smooth:.1f} ms (maks ~{maks_fps:.0f} FPS)"
+            )
+
+        tampilan = gambar_deteksi_minimal(frame, dets, self._fps_smooth, latency_ms=self._infer_ms_smooth)
+        cv2.imshow("Kel-2-Intern-27", tampilan)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            print("Dihentikan lewat tombol Q.")
+            return False
+        return True
+
+    def _cetak_ringkasan(self) -> None:
+        if self._frame_count <= 0:
+            return
+        durasi = max(time.perf_counter() - self._run_t0, 1e-6)
+        avg_loop_fps = self._frame_count / durasi
+        avg_infer_ms = self._total_infer_ms / self._frame_count
+        maks_infer_fps = 1000.0 / max(avg_infer_ms, 1e-3)
+        print(
+            f"Ringkasan: {self._frame_count} frame dalam {durasi:.1f} dtk | "
+            f"loop={avg_loop_fps:.1f} FPS | inferensi={avg_infer_ms:.1f} ms (maks ~{maks_infer_fps:.0f} FPS)"
+        )
+
+    # ------------------------------------------------------------ Loop Utama
+
     def run(self) -> int:
         exit_code = 0
         try:
             self._setup()
             assert self.camera is not None and self.detector is not None
 
-            periode = 1.0 / max(self.cfg.loop_hz, 1.0)
-            prev_perf = time.perf_counter()
-            fps_smooth = 0.0
-            prev_log_key: tuple[State, int] | None = None
-
+            periode = (1.0 / self.cfg.loop_hz) if self.cfg.loop_hz > 0.0 else 0.0
+            self._prev_perf = time.perf_counter()
+            self._last_perf_log_t = self._prev_perf
+            self._run_t0 = self._prev_perf
             self.camera.reset_clock()
 
             while True:
                 t_mulai = time.monotonic()
 
-                if self.vehicle is not None:
-                    veh = self.vehicle.get_state()
-                    if not self.dry_run and (
-                        self.vehicle.operator_ambil_alih or veh.mode != "GUIDED" or not veh.armed
-                    ):
-                        print(f"Operator ambil alih / disarm (mode={veh.mode}). Program berhenti.")
-                        break
-                    if self.vehicle.terputus or veh.umur_heartbeat > self.cfg.batas_heartbeat:
-                        raise VehicleError(self.vehicle.alasan_putus or "Heartbeat autopilot putus.")
-                else:
-                    veh = self._dummy_vehicle(t_mulai)
+                lanjut, veh = self._cek_kendali_kapal(t_mulai)
+                if not lanjut:
+                    break
 
                 ok, frame, t_frame = self.camera.read()
                 if not ok or frame is None:
@@ -161,15 +262,7 @@ class AutonomousBoatRunner:
                     time.sleep(0.02)
                     continue
 
-                raw_dets = self.detector.detect(frame)
-                dets = self.tracker.update(raw_dets, t_frame)
-                scene = self.estimator.bangun_scene(
-                    dets,
-                    t_frame,
-                    kunci_pasangan=self.mission.locked_pair,
-                    abaikan_ids=self.mission.passed_ids,
-                )
-                cmd, status = self.mission.step(scene, veh, t_frame)
+                dets, cmd, status = self._proses_frame(frame, t_frame, veh)
 
                 if cmd.ambil_foto:
                     foto_path = self._simpan_foto_kuning(frame)
@@ -180,33 +273,19 @@ class AutonomousBoatRunner:
                 if self.vehicle is not None and not self.dry_run:
                     self.vehicle.set_cmd(cmd)
 
-                # Cetak log ringkas hanya ketika state atau progres gerbang berubah
-                log_key = (status.state, status.gerbang_dilewati)
-                if log_key != prev_log_key:
-                    print(f"[{status.state.value}] gerbang={status.gerbang_dilewati}/{self.cfg.n_gerbang} | {status.catatan}")
-                    prev_log_key = log_key
+                self._cetak_status_bila_berubah(status)
 
-                # Tampilan minimal: HANYA hasil deteksi + FPS (nol overhead jika --show tidak aktif)
-                if self.show:
-                    now_perf = time.perf_counter()
-                    dt = max(now_perf - prev_perf, 1e-6)
-                    prev_perf = now_perf
-                    fps_inst = 1.0 / dt
-                    fps_smooth = fps_inst if fps_smooth == 0.0 else (0.9 * fps_smooth + 0.1 * fps_inst)
-
-                    tampilan = gambar_deteksi_minimal(frame, dets, fps_smooth)
-                    cv2.imshow("Kel-2-Intern-27", tampilan)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        print("Dihentikan lewat tombol Q.")
-                        break
+                if self.show and not self._tampilkan_preview(frame, dets):
+                    break
 
                 if status.state in (State.SELESAI, State.FAILSAFE_BERHENTI):
                     print(f"Misi berakhir: {status.state.value} ({status.catatan})")
                     break
 
-                sisa = periode - (time.monotonic() - t_mulai)
-                if sisa > 0:
-                    time.sleep(sisa)
+                if periode > 0.0:
+                    sisa = periode - (time.monotonic() - t_mulai)
+                    if sisa > 0.0:
+                        time.sleep(sisa)
 
         except KeyboardInterrupt:
             print("\nDihentikan dengan Ctrl+C.")
@@ -215,6 +294,7 @@ class AutonomousBoatRunner:
             print(f"GAGAL: {exc}")
             exit_code = 1
         finally:
+            self._cetak_ringkasan()
             if self.vehicle is not None:
                 if not self.dry_run:
                     self.vehicle.amankan()
@@ -235,13 +315,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default=cfg.device, help="Device inferensi: xpu (Intel UHD), cpu, atau 0 (CUDA)")
     p.add_argument("--alamat", default=cfg.alamat, help="Alamat MAVLink (tcp:... atau /dev/ttyACM0)")
     p.add_argument("--baud", type=int, default=cfg.baud, help="Baudrate serial Pixhawk")
+    p.add_argument("--loop-hz", type=float, default=cfg.loop_hz, help="Target FPS loop visi (0 = tanpa batas/sleep)")
+    p.add_argument("--mavlink-hz", type=float, default=cfg.mavlink_hz, help="Frekuensi kirim perintah MAVLink (Hz)")
     p.add_argument("--conf", type=float, default=cfg.min_conf, help="Ambang confidence deteksi (default 0.45)")
     p.add_argument("--mirror", action="store_true", help="Balik frame horizontal (tes webcam laptop)")
     p.add_argument("--enhance", action="store_true", help="Aktifkan perbaikan kontras CLAHE untuk webcam gelap/buram")
     p.add_argument("--river-only", action="store_true", help="Selesai otomatis setelah 3 gerbang river")
     p.add_argument("--start", type=float, default=cfg.video_start_sec, help="Detik awal bila memakai video")
     p.add_argument("--speed", type=float, default=cfg.video_speed, help="Kecepatan video (1.0=real-time, 0=tanpa skip)")
-    p.add_argument("--show", action="store_true", help="Tampilkan preview minimal (hanya kotak deteksi + FPS)")
+    p.add_argument("--show", action="store_true", help="Tampilkan preview minimal (hanya kotak deteksi + FPS/ms)")
     p.add_argument("--dry-run", action="store_true", help="Hubungkan MAVLink tanpa arm/gerak")
     p.add_argument("--no-mavlink", action="store_true", help="Jalankan tanpa koneksi MAVLink/SITL")
     p.add_argument("--no-confirm", action="store_true", help="Lewati konfirmasi YA untuk serial Pixhawk")
@@ -254,6 +336,8 @@ def main() -> int:
         model_path=Path(args.model),
         alamat=args.alamat,
         baud=args.baud,
+        loop_hz=max(0.0, float(args.loop_hz)),
+        mavlink_hz=max(1.0, float(args.mavlink_hz)),
         kamera=int(args.camera) if str(args.camera).isdigit() else args.camera,
         mirror=args.mirror,
         enhance_webcam=args.enhance,

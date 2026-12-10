@@ -1,4 +1,11 @@
-"""Kamera threaded zero-lag untuk webcam live + sinkronisasi real-time untuk file video."""
+"""Kamera threaded zero-lag untuk webcam live + sinkronisasi real-time untuk file video.
+
+Optimasi utama:
+  - Memakai `threading.Condition` (bukan polling sleep) agar frame baru langsung
+    diteruskan ke detektor dengan jitter ~0 ms dan CPU idle ~0%.
+  - Meminta format MJPG + resolusi + target FPS ke driver webcam secara eksplisit.
+  - Mode file video mendukung `video_speed` untuk auto-skip agar cocok dengan waktu nyata.
+"""
 
 from __future__ import annotations
 
@@ -47,7 +54,7 @@ def _buka_capture_live(cap_source: int | str) -> cv2.VideoCapture:
 
 
 def cari_webcam(maks_index: int = 6) -> list[int]:
-    """Deteksi daftar index webcam yang dapat dibuka dan membaca frame."""
+    """Deteksi daftar index webcam yang dapat dibuka dan berhasil membaca frame."""
     tersedia: list[int] = []
     for idx in range(maks_index):
         if sys.platform.startswith("linux") and not Path(f"/dev/video{idx}").exists():
@@ -68,7 +75,7 @@ class FrameEnhancer:
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def proses(self, frame: np.ndarray) -> np.ndarray:
-        """Terapkan CLAHE ringan pada luminance (LAB) agar warna bola lebih tegas."""
+        """Terapkan CLAHE ringan pada kanal luminance (LAB) agar warna bola lebih tegas."""
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
         l_ch, a_ch, b_ch = cv2.split(lab)
         l_eq = self._clahe.apply(l_ch)
@@ -76,18 +83,14 @@ class FrameEnhancer:
 
 
 class ThreadedCamera:
-    """Pembaca kamera/video OOP.
-
-    - Kamera live: memakai thread pembaca khusus agar selalu mengambil frame terbaru
-      tanpa antrean basi (latency rendah di NUC i3).
-    - File video: mendukung `video_speed` untuk auto-skip frame agar sinkron real-time.
-    """
+    """Pembaca kamera/video OOP dengan latensi rendah untuk Intel NUC."""
 
     def __init__(
         self,
         source: int | str | Path | None = 0,
         width: int = 640,
         height: int = 480,
+        fps: int = 30,
         fourcc: str = "MJPG",
         mirror: bool = False,
         enhance: bool = False,
@@ -125,12 +128,15 @@ class ThreadedCamera:
             raise RuntimeError(f"Tidak bisa membuka sumber kamera/video: {self.source}")
 
         if self.is_live:
+            # Urutan setting V4L2 penting: FOURCC -> WIDTH -> HEIGHT -> FPS -> BUFFERSIZE
             if fourcc:
                 self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
             if width > 0:
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             if height > 0:
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if fps > 0:
+                self.cap.set(cv2.CAP_PROP_FPS, float(fps))
             if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
                 self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         elif start_time_sec > 0:
@@ -145,8 +151,9 @@ class ThreadedCamera:
         self._clock_t0: float | None = None
         self._clock_frame0 = self._video_frame_pos
 
-        # State thread khusus kamera live (selalu simpan 1 frame terbaru)
+        # Sinkronisasi thread kamera live memakai Condition (tanpa polling sleep)
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._latest_ok = False
@@ -168,15 +175,17 @@ class ThreadedCamera:
             ok, frame = self.cap.read()
             now = time.monotonic()
             if not ok:
-                with self._lock:
+                with self._cond:
                     self._latest_ok = False
+                    self._cond.notify_all()
                 time.sleep(0.01)
                 continue
-            with self._lock:
+            with self._cond:
                 self._latest_ok = True
                 self._latest_frame = frame
                 self._latest_t = now
                 self._latest_seq += 1
+                self._cond.notify_all()
 
     @property
     def fps(self) -> float:
@@ -184,7 +193,7 @@ class ThreadedCamera:
         return val if val > 0 else 30.0
 
     def reset_clock(self) -> None:
-        """Setel ulang jam real-time untuk file video tepat sebelum loop misi mulai."""
+        """Setel ulang jam real-time untuk file video tepat sebelum loop misi dimulai."""
         if not self.is_live:
             self._clock_t0 = time.monotonic()
             self._clock_frame0 = self._video_frame_pos
@@ -200,19 +209,30 @@ class ThreadedCamera:
         """Kembalikan `(ok, frame, timestamp_monotonic)` paling terbaru."""
         if self.is_live:
             batas = time.monotonic() + wait_timeout
-            while time.monotonic() < batas:
-                with self._lock:
-                    if self._latest_seq != self._last_read_seq and self._latest_ok and self._latest_frame is not None:
+            frame: Any = None
+            ts = 0.0
+            with self._cond:
+                while not self._stop_event.is_set():
+                    if (
+                        self._latest_seq != self._last_read_seq
+                        and self._latest_ok
+                        and self._latest_frame is not None
+                    ):
                         self._last_read_seq = self._latest_seq
                         frame = self._latest_frame
                         ts = self._latest_t
-                        return True, self._post_frame(frame), ts
-                time.sleep(0.002)
+                        break
+                    sisa = batas - time.monotonic()
+                    if sisa <= 0:
+                        if self._latest_ok and self._latest_frame is not None:
+                            frame = self._latest_frame
+                            ts = self._latest_t
+                        break
+                    self._cond.wait(timeout=sisa)
 
-            with self._lock:
-                if self._latest_ok and self._latest_frame is not None:
-                    return True, self._post_frame(self._latest_frame), self._latest_t
-            return False, None, time.monotonic()
+            if frame is None:
+                return False, None, time.monotonic()
+            return True, self._post_frame(frame), ts
 
         # Mode file video: lompati frame tertinggal bila video_speed > 0.
         if self.video_speed > 0.0:
@@ -244,6 +264,8 @@ class ThreadedCamera:
 
     def release(self) -> None:
         self._stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
         if self.cap is not None:
@@ -254,4 +276,3 @@ class ThreadedCamera:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
-
