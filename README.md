@@ -59,7 +59,10 @@ flowchart LR
 | [kapal/detector.py](kapal/detector.py) | `FastDetector`, `gambar_deteksi_minimal()` | **Direct OpenVINO** tanpa PyTorch/Ultralytics + tampilan minimal (hanya kotak deteksi & FPS) |
 | [kapal/tracker.py](kapal/tracker.py) | `BuoyTracker`, `GateEstimator`, `GateCounter` | Pelabelan ID bola berbasis `last_pixel`, filter kemiringan `<= 30%`, penguncian pasangan `(hijau#id, merah#id)`, & penghitung 3 gerbang |
 | [kapal/mission.py](kapal/mission.py) | `MissionController` | State machine lengkap + kontroler proporsional dengan EMA smoothing & deadzone |
-| [kapal/vehicle.py](kapal/vehicle.py) | `VehicleController` | Komunikasi MAVLink non-blocking (reader thread, sender 10 Hz, GCS heartbeat, deadman `0,5 s`, `amankan()`) |
+| [kapal/laju.py](kapal/laju.py) | `PenyetaraFrame` | Menyetarakan parameter "per frame" (EMA, `n_stabil`, dll.) ke 12 Hz agar perilaku kapal sama di FPS berapa pun |
+| [kapal/vehicle.py](kapal/vehicle.py) | `VehicleController` | Komunikasi MAVLink non-blocking (reader thread, sender `kirim_hz` 12 Hz, GCS heartbeat, deadman `0,5 s`, `amankan()`) |
+| [tools/benchmark.py](tools/benchmark.py) | — | Ukur latensi inferensi CPU vs iGPU dan FPS webcam nyata (jalankan di NUC) |
+| [tools/simulasi_misi.py](tools/simulasi_misi.py) | — | Simulasi closed-loop misi tanpa kapal/SITL untuk cek logika sebelum turun ke air |
 | [best_openvino_model/](best_openvino_model/) | `YOLO26n` (6 kelas) | Model OpenVINO IR (`best.xml`, `best.bin` 9,2 MB, `metadata.yaml`: `Ball Black`, `Ball_Blue`, `Ball_Green`, `Ball_Red`, `Blue_Box`, `Yellow_Box`) |
 | [requirements.txt](requirements.txt) | — | 5 paket ringan untuk NUC (tanpa PyTorch/Ultralytics) |
 
@@ -127,4 +130,21 @@ python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --dry-run
 
 # 5. Tes kamera & deteksi murni tanpa SITL/Pixhawk
 python3 main.py --camera 0 --no-mavlink --show
+
+# 6. Benchmark di NUC: device mana yang tercepat + FPS webcam sebenarnya
+python3 tools/benchmark.py --camera 0
+
+# 7. Simulasi misi tanpa kapal (cek logika setelah mengubah parameter/kode)
+python3 tools/simulasi_misi.py --banyak 20
 ```
+
+---
+
+## 6. Performa & FPS
+
+- **Batas FPS loop** diatur `loop_hz` di [kapal/config.py](kapal/config.py) (default 30) atau `--loop-hz`. FPS nyata = yang paling kecil di antara `loop_hz`, FPS webcam, dan `1000 / latensi inferensi`.
+- Program mencetak `[STAT] FPS loop ... | inferensi rata-rata ... ms` tiap 10 detik (`--stat 0` untuk mematikan), jadi FPS tetap terlihat walau headless.
+- **Pilih device tercepat** dengan `tools/benchmark.py`. Di i3-10110U, CPU bisa lebih cepat daripada UHD 620; pakai `--device cpu` jika begitu.
+- **Webcam** bisa menurunkan FPS sendiri di tempat gelap (auto-exposure). Cek dengan `tools/benchmark.py --camera 0`, lalu matikan: `v4l2-ctl -d /dev/video0 -c exposure_dynamic_framerate=0`.
+- **Perilaku kapal tidak berubah saat FPS naik**: parameter per-frame (`ema_steering`, `n_stabil`, `fallback_hitam_frames`, `frame_tahan_kuning`) disetarakan otomatis ke `hz_referensi` = 12 Hz oleh [kapal/laju.py](kapal/laju.py). Perintah ke Pixhawk tetap dikirim `kirim_hz` = 12 Hz.
+- Throttling: chip 15 W berbagi daya CPU & iGPU. Set governor `performance` (`sudo cpupower frequency-set -g performance`) dan pastikan pendinginan baik; tes minimal 5–10 menit.

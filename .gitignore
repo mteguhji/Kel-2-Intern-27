@@ -11,3 +11,6 @@ logs/
 
 # Konfigurasi lokal
 .env
+
+# Cache kompilasi OpenVINO (dibuat otomatis saat start)
+.ov_cache/

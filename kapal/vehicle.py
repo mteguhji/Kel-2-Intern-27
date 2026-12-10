@@ -1,4 +1,14 @@
-"""Pengendali komunikasi MAVLink non-blocking (reader thread, sender 10 Hz, deadman 0,5 s)."""
+"""Pengendali komunikasi MAVLink non-blocking untuk ArduPilot Rover/Boat.
+
+Tiga jalur berjalan bersamaan:
+- thread `MavReader`  : terus membaca pesan (heartbeat, posisi, heading, ACK) ke state internal.
+- thread `MavSender`  : tiap 1/`kirim_hz` detik mengirim perintah gerak terakhir + heartbeat GCS 1 Hz.
+                        Jika perintah lebih tua dari `deadman_timeout`, yang dikirim maju=0, belok=0.
+- loop utama (main.py): membaca `get_state()` dan menyetor perintah baru lewat `set_cmd()`.
+
+Keselamatan: begitu mode bukan GUIDED atau kapal di-disarm dari RC/GCS, program berhenti
+mengirim perintah (`operator_ambil_alih`) dan tidak pernah melawan operator.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +23,7 @@ from .config import Config
 from .models import Command, VehicleState
 
 mavlink = mavutil.mavlink
+# Bitmask SET_POSITION_TARGET_LOCAL_NED: abaikan posisi & akselerasi & yaw, pakai kecepatan + yaw rate.
 MASK_KECEPATAN_DAN_YAW_RATE = 1511
 
 
@@ -80,6 +91,7 @@ class VehicleController:
     # -------------------------------------------------------------- Siklus hidup
 
     def start(self, timeout: float = 15.0) -> None:
+        """Buka koneksi, tunggu heartbeat ArduPilot, lalu jalankan thread reader & sender."""
         if self._started:
             return
         if self._external_mav is not None:
@@ -106,10 +118,7 @@ class VehicleController:
         self._reader_thread.start()
         self._sender_thread.start()
 
-        try:
-            self._minta_telemetri(self.cfg.telemetri_hz)
-        except VehicleError:
-            pass
+        self._minta_telemetri(self.cfg.telemetri_hz)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -222,7 +231,7 @@ class VehicleController:
             )
 
     def _sender_loop(self) -> None:
-        periode = 1.0 / max(self.cfg.loop_hz, 1.0)
+        periode = 1.0 / max(self.cfg.kirim_hz, 1.0)
         while not self._stop_event.is_set():
             now = time.monotonic()
             with self._lock:
@@ -279,6 +288,7 @@ class VehicleController:
             )
 
     def set_cmd(self, cmd: Command) -> None:
+        """Setor perintah gerak terbaru; thread pengirim yang meneruskannya ke autopilot."""
         if not math.isfinite(cmd.maju) or not math.isfinite(cmd.belok):
             raise VehicleError(f"Command tidak valid: {cmd}")
         with self._lock:
@@ -286,6 +296,7 @@ class VehicleController:
             self._last_cmd_rx_t = time.monotonic()
 
     def _perintah(self, perintah: int, *param: float, percobaan: int = 5) -> None:
+        """Kirim COMMAND_LONG dan tunggu COMMAND_ACK (maks 1 detik per percobaan)."""
         params = [float(p) for p in param] + [0.0] * (7 - len(param))
         for ke in range(percobaan):
             t_kirim = time.monotonic()
@@ -305,6 +316,7 @@ class VehicleController:
         raise VehicleError(f"Perintah {perintah} tidak dijawab.")
 
     def _minta_telemetri(self, hz: float) -> None:
+        """Minta autopilot mengirim pesan telemetri pada `hz`. Pesan yang ditolak dilewati saja."""
         interval_us = 1e6 / max(hz, 1.0)
         for msg_id in (
             mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
@@ -313,7 +325,10 @@ class VehicleController:
             mavlink.MAVLINK_MSG_ID_ATTITUDE,
             mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
         ):
-            self._perintah(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, interval_us, percobaan=2)
+            try:
+                self._perintah(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, interval_us, percobaan=2)
+            except VehicleError:
+                continue
 
     def _tunggu(self, syarat, timeout: float, pesan: str) -> None:
         batas = time.monotonic() + timeout
@@ -334,6 +349,7 @@ class VehicleController:
         self._tunggu(lambda: self._mode == nama, timeout, f"Gagal pindah mode {nama}.")
 
     def pastikan_armed(self, timeout: float = 60.0) -> None:
+        """Arm kapal (diulang tiap detik sampai `timeout`) dan aktifkan kendali program."""
         if self.get_state().armed:
             with self._lock:
                 self._armed_oleh_program = True

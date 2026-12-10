@@ -6,13 +6,15 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any
 
 import cv2
 import numpy as np
 
+FrameHasil = tuple[bool, np.ndarray | None, float]  # (ok, frame BGR, timestamp monotonic)
+
 
 def _normalisasi_source(source: int | str | Path | None) -> int | str:
+    """Ubah input kamera menjadi index webcam (int) atau path/URL (str)."""
     if source is None:
         return 0
     if isinstance(source, int):
@@ -32,6 +34,7 @@ def _is_live_source(source: int | str) -> bool:
 
 
 def _buka_capture_live(cap_source: int | str) -> cv2.VideoCapture:
+    """Buka webcam dengan backend native OS (V4L2 di Linux, DirectShow di Windows) bila ada."""
     backends: list[int] = []
     if sys.platform.startswith("linux") and hasattr(cv2, "CAP_V4L2"):
         backends.append(cv2.CAP_V4L2)
@@ -76,11 +79,12 @@ class FrameEnhancer:
 
 
 class ThreadedCamera:
-    """Pembaca kamera/video OOP.
+    """Pembaca kamera/video.
 
-    - Kamera live: memakai thread pembaca khusus agar selalu mengambil frame terbaru
-      tanpa antrean basi (latency rendah di NUC i3).
-    - File video: mendukung `video_speed` untuk auto-skip frame agar sinkron real-time.
+    - Kamera live: thread khusus terus membaca webcam dan hanya menyimpan 1 frame terbaru,
+      sehingga loop utama tidak pernah memproses frame basi (latency rendah di NUC i3).
+      `read()` menunggu frame *baru*, jadi FPS loop tidak bisa melebihi FPS webcam.
+    - File video: `video_speed` > 0 melompati frame tertinggal agar sinkron dengan waktu nyata.
     """
 
     def __init__(
@@ -101,82 +105,94 @@ class ThreadedCamera:
         self.video_speed = max(0.0, float(video_speed))
         self._enhancer = FrameEnhancer() if enhance else None
 
-        if not self.is_live:
-            s = str(normalized)
-            if not s.startswith(("http://", "https://", "rtsp://")):
-                path = Path(s)
-                if not path.exists():
-                    raise FileNotFoundError(f"Sumber video tidak ditemukan: {path}")
-            self.cap = cv2.VideoCapture(s)
-        else:
-            self.cap = _buka_capture_live(normalized)
-            if not self.cap.isOpened() and isinstance(normalized, int):
-                for alt_idx in cari_webcam():
-                    if alt_idx == normalized:
-                        continue
-                    cap_alt = _buka_capture_live(alt_idx)
-                    if cap_alt.isOpened():
-                        self.cap = cap_alt
-                        self.source = alt_idx
-                        break
-                    cap_alt.release()
-
+        self.cap = self._buka_live(normalized) if self.is_live else self._buka_video(normalized)
         if not self.cap.isOpened():
             raise RuntimeError(f"Tidak bisa membuka sumber kamera/video: {self.source}")
 
         if self.is_live:
-            if fourcc:
-                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-            if width > 0:
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            if height > 0:
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
-                self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self._atur_webcam(width, height, fourcc)
         elif start_time_sec > 0:
-            target_ms = float(start_time_sec) * 1000.0
-            self.cap.set(cv2.CAP_PROP_POS_MSEC, target_ms)
-            if self.cap.get(cv2.CAP_PROP_POS_MSEC) < target_ms * 0.5:
-                fps_vid = self.cap.get(cv2.CAP_PROP_FPS)
-                if fps_vid > 0:
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_time_sec * fps_vid))
+            self._lompat_ke_detik(start_time_sec)
 
+        # Posisi & jam untuk sinkronisasi file video
         self._video_frame_pos = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES) or 0) if not self.is_live else 0
         self._clock_t0: float | None = None
         self._clock_frame0 = self._video_frame_pos
 
-        # State thread khusus kamera live (selalu simpan 1 frame terbaru)
-        self._lock = threading.Lock()
+        # State thread kamera live (selalu simpan 1 frame terbaru)
+        self._cond = threading.Condition()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._latest_ok = False
-        self._latest_frame: Any = None
+        self._latest_frame: np.ndarray | None = None
         self._latest_t = 0.0
         self._latest_seq = 0
         self._last_read_seq = 0
 
         if self.is_live:
-            self._mulai_thread_live()
+            self._thread = threading.Thread(target=self._grab_loop, name="CameraGrabber", daemon=True)
+            self._thread.start()
 
-    def _mulai_thread_live(self) -> None:
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._grab_loop, name="CameraGrabber", daemon=True)
-        self._thread.start()
+    # ---------------------------------------------------------------- Pembukaan
+
+    def _buka_live(self, source: int | str) -> cv2.VideoCapture:
+        cap = _buka_capture_live(source)
+        if cap.isOpened() or not isinstance(source, int):
+            return cap
+        # Index yang diminta gagal: coba webcam lain yang tersedia.
+        for alt_idx in cari_webcam():
+            if alt_idx == source:
+                continue
+            cap_alt = _buka_capture_live(alt_idx)
+            if cap_alt.isOpened():
+                self.source = alt_idx
+                return cap_alt
+            cap_alt.release()
+        return cap
+
+    def _buka_video(self, source: int | str) -> cv2.VideoCapture:
+        s = str(source)
+        if not s.startswith(("http://", "https://", "rtsp://")) and not Path(s).exists():
+            raise FileNotFoundError(f"Sumber video tidak ditemukan: {s}")
+        return cv2.VideoCapture(s)
+
+    def _atur_webcam(self, width: int, height: int, fourcc: str) -> None:
+        if fourcc:
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        if width > 0:
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        if height > 0:
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    def _lompat_ke_detik(self, start_time_sec: float) -> None:
+        target_ms = float(start_time_sec) * 1000.0
+        self.cap.set(cv2.CAP_PROP_POS_MSEC, target_ms)
+        if self.cap.get(cv2.CAP_PROP_POS_MSEC) < target_ms * 0.5:
+            fps_vid = self.cap.get(cv2.CAP_PROP_FPS)
+            if fps_vid > 0:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_time_sec * fps_vid))
+
+    # ---------------------------------------------------------------- Thread live
 
     def _grab_loop(self) -> None:
         while not self._stop_event.is_set():
             ok, frame = self.cap.read()
             now = time.monotonic()
-            if not ok:
-                with self._lock:
+            with self._cond:
+                if not ok:
                     self._latest_ok = False
+                else:
+                    self._latest_ok = True
+                    self._latest_frame = frame
+                    self._latest_t = now
+                    self._latest_seq += 1
+                    self._cond.notify_all()
+            if not ok:
                 time.sleep(0.01)
-                continue
-            with self._lock:
-                self._latest_ok = True
-                self._latest_frame = frame
-                self._latest_t = now
-                self._latest_seq += 1
+
+    # ---------------------------------------------------------------- API publik
 
     @property
     def fps(self) -> float:
@@ -196,25 +212,28 @@ class ThreadedCamera:
             frame = self._enhancer.proses(frame)
         return frame
 
-    def read(self, wait_timeout: float = 0.5) -> tuple[bool, np.ndarray | None, float]:
+    def read(self, wait_timeout: float = 0.5) -> FrameHasil:
         """Kembalikan `(ok, frame, timestamp_monotonic)` paling terbaru."""
         if self.is_live:
-            batas = time.monotonic() + wait_timeout
-            while time.monotonic() < batas:
-                with self._lock:
-                    if self._latest_seq != self._last_read_seq and self._latest_ok and self._latest_frame is not None:
-                        self._last_read_seq = self._latest_seq
-                        frame = self._latest_frame
-                        ts = self._latest_t
-                        return True, self._post_frame(frame), ts
-                time.sleep(0.002)
+            return self._read_live(wait_timeout)
+        return self._read_video()
 
-            with self._lock:
-                if self._latest_ok and self._latest_frame is not None:
-                    return True, self._post_frame(self._latest_frame), self._latest_t
-            return False, None, time.monotonic()
+    def _read_live(self, wait_timeout: float) -> FrameHasil:
+        with self._cond:
+            ada_baru = self._cond.wait_for(
+                lambda: self._latest_seq != self._last_read_seq and self._latest_ok and self._latest_frame is not None,
+                timeout=wait_timeout,
+            )
+            if ada_baru:
+                self._last_read_seq = self._latest_seq
+            # Tidak ada frame baru dalam batas waktu: pakai frame terakhir bila masih valid.
+            if not (self._latest_ok and self._latest_frame is not None):
+                return False, None, time.monotonic()
+            frame, ts = self._latest_frame, self._latest_t
+        return True, self._post_frame(frame), ts
 
-        # Mode file video: lompati frame tertinggal bila video_speed > 0.
+    def _read_video(self) -> FrameHasil:
+        # Lompati frame tertinggal bila video_speed > 0 agar sinkron dengan waktu nyata.
         if self.video_speed > 0.0:
             now = time.monotonic()
             if self._clock_t0 is None:
@@ -254,4 +273,3 @@ class ThreadedCamera:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
-
