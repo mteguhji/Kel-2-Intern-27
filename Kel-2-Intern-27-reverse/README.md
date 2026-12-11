@@ -128,6 +128,8 @@ python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --dry-run
 # 5. Mode Pulang-Pergi penuh (--reverse) & Langsung Pulang dari Bola Biru (--reverse-only)
 python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse
 python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only
+python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only --rev-option 1 --rev-mundur-timeout 20
+python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only --rev-option 2 --rev-river1-delay 1.5
 
 # 6. Mode GUI Debug lengkap (garis tengah 320px, garis kuning y_batas, koneksi waypoint gerbang, error_x)
 python3 main.py --camera 0 --device xpu --loop-hz 0 --reverse --debug

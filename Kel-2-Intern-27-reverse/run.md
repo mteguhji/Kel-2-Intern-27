@@ -13,8 +13,15 @@ python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0
 python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse
 
 # 3. Mode Langsung Pulang dari dekat Bola Biru (--reverse-only):
-#    Cocok jika misi utama sudah selesai di ujung dekat bola biru lalu program dimatikan
+#    Default --rev-option auto mengaktifkan Opsi 1 & Opsi 2 sekaligus:
+#    - Opsi 1: biru belum ke-detect -> mundur terus s/d 20 dtk (begitu ke-detect langsung lanjut)
+#    - Opsi 2: kuning ke-detect -> skip mundur & orbit biru (kecuali biru di depan kuning -> melambung kanan lalu masuk kiri sejajar kuning)
+#    - River 1: 1.6 dtk setelah bola River 1 hilang -> langsung SELESAI
 python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only
+
+# Pilih eksplisit Opsi 1 saja atau Opsi 2 saja bila diperlukan:
+python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only --rev-option 1 --rev-mundur-timeout 20
+python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0 --loop-hz 0 --reverse-only --rev-option 2 --rev-river1-delay 1.5
 
 # 4. Tes preview kamera minimal (kotak deteksi + FPS + Speed & Arah)
 python3 main.py --camera 0 --device xpu --loop-hz 0 --reverse --show

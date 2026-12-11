@@ -559,6 +559,7 @@ def gambar_debug_overlay(
         State.TABRAK_BIRU,
         State.REV_MUNDUR_BIRU,
         State.REV_PUTARI_BIRU,
+        State.REV_HINDARI_BIRU,
     ):
         y_ref_ratio = cfg.y_batas_biru
         y_ref_label = f"y_biru={y_ref_ratio:.2f}"
@@ -687,6 +688,34 @@ def gambar_debug_overlay(
             target_pt = (vx, hy)
             active_err_x = err_ht
             wp_tag = "WP-HITAM(R)"
+        elif st == State.REV_HINDARI_BIRU and (scene.biru is not None or scene.kuning is not None):
+            if scene.biru is not None and scene.kuning is not None:
+                cv2.line(
+                    canvas,
+                    (int(scene.biru.cx), int(scene.biru.cy)),
+                    (int(scene.kuning.cx), int(scene.kuning.cy)),
+                    (0, 140, 255),
+                    1,
+                )
+            if scene.biru is not None and scene.biru.error_x > -0.48:
+                bx, by = int(scene.biru.cx), int(scene.biru.cy)
+                err_b = scene.biru.error_x - (-0.68)
+                vx = int(np.clip(mid_x + err_b * half_w, 12, w - 12))
+                cv2.circle(canvas, (bx, by), 10, (0, 80, 255), 2)
+                cv2.line(canvas, (bx, by), (vx, by), (0, 200, 255), 2)
+                cv2.circle(canvas, (vx, by), 8, (0, 255, 255), 2)
+                target_pt = (vx, by)
+                active_err_x = err_b
+                wp_tag = "WP-MELAMBUNG(R)"
+            elif scene.kuning is not None:
+                kx, ky = int(scene.kuning.cx), int(scene.kuning.cy)
+                err_k = scene.kuning.error_x - (-0.42)
+                vx = int(np.clip(mid_x + err_k * half_w, 12, w - 12))
+                cv2.line(canvas, (kx, ky), (vx, ky), (0, 230, 255), 1)
+                cv2.circle(canvas, (vx, ky), 8, (0, 230, 255), 2)
+                target_pt = (vx, ky)
+                active_err_x = err_k
+                wp_tag = "WP-SISI-KUNING"
         elif scene.kuning is not None and st in (
             State.BELOK_KIRI,
             State.ARAHKAN_KUNING,

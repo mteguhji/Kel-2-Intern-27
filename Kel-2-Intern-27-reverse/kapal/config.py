@@ -188,16 +188,21 @@ class Config:
     # ---------------------------------------------------- Mode Reverse (Eksperimen)
     reverse_mission: bool = False          # --reverse: pulang-pergi penuh setelah tabrak biru
     reverse_only: bool = False             # --reverse-only: langsung pulang dari posisi bola biru
-    laju_mundur_biru: float = 0.55         # m/s saat mundur menjauhi bola biru
-    durasi_mundur_min: float = 1.2         # detik minimum mundur
-    durasi_mundur_maks: float = 2.8        # detik maksimum mundur
+    rev_opsi: str = "auto"                 # "auto" (opsi 1+2 aktif), "1" (mundur cari biru), "2" (skip/hindari ke kuning)
+    laju_mundur_biru: float = 0.55         # m/s saat mundur menjauhi / mencari bola biru
+    durasi_mundur_min: float = 1.2         # detik minimum mundur setelah bola biru terlihat
+    durasi_mundur_maks: float = 2.8        # detik maksimum mundur setelah bola biru terlihat
+    timeout_mundur_biru: float = 20.0      # detik maksimum mundur terus jika bola biru belum terdeteksi (15-30 dtk)
     area_aman_mundur: float = 0.008        # area_ratio biru dianggap cukup aman untuk mulai orbit
-    laju_orbit_biru: float = 0.60          # m/s saat memutari bola biru
-    laju_belok_orbit: float = 28.0         # deg/s saat manuver mengitari bola biru
+    laju_orbit_biru: float = 0.60          # m/s saat memutari / menghindari bola biru
+    laju_belok_orbit: float = 28.0         # deg/s saat manuver mengitari / menghindari bola biru
     sudut_buka_orbit: float = 50.0         # derajat buka haluan kiri agar tidak menyenggol biru
     sudut_putar_orbit_min: float = 195.0   # derajat putar kanan minimal mengitari belakang biru
     sudut_putar_orbit_maks: float = 245.0  # derajat putar kanan maksimal orbit
+    sudut_melambung_kanan: float = 45.0    # derajat buka haluan kanan saat hindari biru di depan box kuning
+    durasi_melambung_biru: float = 3.2     # detik melambung di sisi kanan bola biru sebelum masuk kiri sejajar kuning
     jeda_aman_hitam_rev: float = 2.6       # detik maju ke Timur melewati hitam sebelum belok kanan
+    durasi_selesai_river1: float = 1.6     # detik setelah bola River 1 (pulang) hilang -> langsung SELESAI (1-2 dtk)
 
     # ------------------------------------------------------------------ Timeout
     timeout_cari: float = 30.0

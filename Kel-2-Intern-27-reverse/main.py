@@ -357,6 +357,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--river-only", action="store_true", help="Selesai otomatis setelah 3 gerbang river")
     p.add_argument("--reverse", action="store_true", help="Setelah tabrak bola biru, mundur + putari biru + pulang lewat river 3-2-1")
     p.add_argument("--reverse-only", action="store_true", help="Langsung mulai fase pulang dari dekat bola biru menuju river 3-2-1")
+    p.add_argument(
+        "--rev-option",
+        choices=["auto", "1", "2"],
+        default=cfg.rev_opsi,
+        help="Opsi reverse: auto (opsi 1+2 aktif), 1 (mundur cari biru s/d timeout), 2 (skip/hindari biru ke kuning)",
+    )
+    p.add_argument(
+        "--rev-mundur-timeout",
+        type=float,
+        default=cfg.timeout_mundur_biru,
+        help="Timeout mundur terus (detik) saat bola biru belum terdeteksi (default 20, rentang 15-30)",
+    )
+    p.add_argument(
+        "--rev-river1-delay",
+        type=float,
+        default=cfg.durasi_selesai_river1,
+        help="Waktu (detik) setelah bola River 1 hilang sebelum misi langsung SELESAI (default 1.6)",
+    )
     p.add_argument("--start", type=float, default=cfg.video_start_sec, help="Detik awal bila memakai video")
     p.add_argument("--speed", type=float, default=cfg.video_speed, help="Kecepatan video (1.0=real-time, 0=tanpa skip)")
     p.add_argument("--show", action="store_true", help="Tampilkan preview minimal (kotak deteksi, FPS/ms, speed & arah gerak)")
@@ -389,6 +407,9 @@ def main() -> int:
         river_only=args.river_only,
         reverse_mission=args.reverse,
         reverse_only=args.reverse_only,
+        rev_opsi=args.rev_option,
+        timeout_mundur_biru=max(3.0, float(args.rev_mundur_timeout)),
+        durasi_selesai_river1=max(0.5, float(args.rev_river1_delay)),
     )
     runner = AutonomousBoatRunner(
         cfg=cfg,

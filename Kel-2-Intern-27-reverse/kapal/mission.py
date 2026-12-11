@@ -7,12 +7,15 @@ Urutan misi normal (tanpa --reverse):
   4. Tabrak Biru  : luruskan ke bola biru -> dekati & tabrak -> SELESAI.
 
 Urutan tambahan saat `--reverse` (Pulang-Pergi) atau `--reverse-only` (mulai dari biru):
-  5. REV_MUNDUR_BIRU    : mundur lurus sampai jarak aman dari bola biru.
-  6. REV_PUTARI_BIRU    : buka haluan kiri ~50 deg lalu mengitari belakang bola biru ke kanan
-                          ~230 deg sampai berbalik arah 180 deg menghadap jalur pulang.
-  7. REV_ARAHKAN_KUNING : scan box kuning di sisi KIRI kapal & ambil foto pulang.
-  8. REV_CARI/LEWATI_HITAM -> REV_BELOK_KANAN : jaga bola hitam di KANAN -> belok kanan ~90 deg.
-  9. River Pulang 3->2->1 : polaritas gerbang otomatis dibalik (MERAH kiri, HIJAU kanan) -> SELESAI.
+  - Opsi 1 (`--rev-option 1` / `auto`): bila bola biru belum terdeteksi, kapal mundur terus
+    hingga `timeout_mundur_biru` (default 20 dtk, rentang 15-30 dtk); begitu biru terdeteksi
+    langsung lanjut manuver mengitari bola biru (`REV_PUTARI_BIRU`).
+  - Opsi 2 (`--rev-option 2` / `auto`): bila box kuning sudah terdeteksi tanpa terhalang bola biru,
+    skip mundur & skip putari biru, langsung lanjut dari fase box kuning; KECUALI bila di depan
+    kapal ada bola biru dan di depannya lagi ada box kuning -> masuk `REV_HINDARI_BIRU` (belok
+    kanan melambung -> masuk kiri sejajar di sisi box kuning -> lanjut pulang).
+  - River Pulang 3->2->1: polaritas gerbang dibalik (MERAH kiri, HIJAU kanan), dan di River 1
+    misi langsung `SELESAI` setelah bola hilang `durasi_selesai_river1` (default 1,6 dtk).
 
 Semua smoothing dan debouncing bersifat adaptif terhadap `dt` (detik),
 sehingga perilaku kemudi konsisten di 12 FPS, 20 FPS, maupun 30+ FPS.
@@ -40,8 +43,8 @@ class MissionController:
         self.gate_counter = GateCounter(cfg)
 
         if cfg.reverse_only:
-            self._state = State.CARI_BIRU
-            self._catatan = "Reverse-only: cari bola biru lalu putar balik"
+            self._state = State.REV_MUNDUR_BIRU
+            self._catatan = f"Reverse-only (opsi={cfg.rev_opsi}): cek biru/kuning"
         else:
             self._state = State.CARI_GERBANG
             self._catatan = "Mencari gerbang"
@@ -90,12 +93,26 @@ class MissionController:
         self._heading_sungai_maju: float | None = None
         self._heading_balik_timur = 0.0
         self._heading_sungai_pulang = 180.0
+        self._biru_mundur_terlihat = False
+        self._biru_mundur_lihat_t: float | None = None
+        self._kuning_awal_streak = 0
         self._orbit_tahap = 0
         self._orbit_prev_hdg = 0.0
         self._orbit_akum_kiri = 0.0
         self._orbit_akum_kanan = 0.0
+        self._hindari_tahap = 0
+        self._hindari_prev_hdg = 0.0
+        self._hindari_akum_kanan = 0.0
+        self._hindari_lewat_t: float | None = None
+        self._hindari_tahap2_t: float | None = None
+        self._hdg_sejajar_kuning = 0.0
+        self._biru_hindar_dekat = False
+        self._biru_hindar_last_x = 0.0
         self._foto_rev_tersimpan = False
         self._akumulasi_belok_kanan = 0.0
+        self._river1_dekat_streak = 0
+        self._river1_pernah_dekat = False
+        self._river1_hilang_sejak: float | None = None
 
     # ------------------------------------------------------------ Properti
 
@@ -130,6 +147,7 @@ class MissionController:
             return
         if self._state in (
             State.REV_PUTARI_BIRU,
+            State.REV_HINDARI_BIRU,
             State.REV_ARAHKAN_KUNING,
             State.REV_FOTO_KUNING,
             State.REV_KEMBALI_KE_HITAM,
@@ -194,6 +212,7 @@ class MissionController:
             self._reverse_only_init = True
             self._heading_jalur_biru = vehicle.heading
             self._heading_tabrak = vehicle.heading
+            self._heading_balik_timur = (vehicle.heading + 180.0) % 360.0
 
         if self._waktu_masuk_state is None:
             self._waktu_masuk_state = t
@@ -227,6 +246,8 @@ class MissionController:
             cmd = self._fase_rev_mundur_biru(scene, vehicle, t)
         elif st == State.REV_PUTARI_BIRU:
             cmd = self._fase_rev_putari_biru(scene, vehicle, t)
+        elif st == State.REV_HINDARI_BIRU:
+            cmd = self._fase_rev_hindari_biru(scene, vehicle, t)
         elif st == State.REV_ARAHKAN_KUNING:
             cmd = self._fase_rev_arahkan_kuning(scene, vehicle, t)
         elif st == State.REV_FOTO_KUNING:
@@ -339,13 +360,57 @@ class MissionController:
 
         return self._cmd(t, cfg.laju_nudge, arah_cari * cfg.belok_nudge * 0.75, f"Nudge cari pasangan {buoy.kelas}")
 
+    def _cek_selesai_river1_bola_hilang(self, scene: Scene, t: float) -> Command | None:
+        """Di River 1 (gerbang ke-3 arah pulang), bila bola sempat dekat lalu semua hilang 1-2 dtk -> SELESAI."""
+        cfg = self.cfg
+        if not self._reverse_leg or self.gate_counter.count < (cfg.n_gerbang - 1):
+            self._river1_dekat_streak = 0
+            self._river1_pernah_dekat = False
+            self._river1_hilang_sejak = None
+            return None
+        if (t - self._waktu_lewat_gerbang) < cfg.cooldown_gerbang:
+            return None
+
+        ada_dekat = (
+            (scene.gate is not None and scene.gate.y2_max_ratio >= 0.62)
+            or (scene.satu_buoy is not None and scene.satu_buoy.y2_ratio >= 0.62)
+        )
+        if ada_dekat:
+            self._river1_dekat_streak += 1
+            if self._river1_dekat_streak >= 2:
+                self._river1_pernah_dekat = True
+                self._river1_hilang_sejak = None
+            return None
+
+        self._river1_dekat_streak = 0
+        if scene.gate is None and scene.satu_buoy is None and self._river1_pernah_dekat:
+            if self._river1_hilang_sejak is None:
+                self._river1_hilang_sejak = t
+            elif (t - self._river1_hilang_sejak) >= cfg.durasi_selesai_river1:
+                self.gate_counter.paksa_selesai(cfg.n_gerbang)
+                self._pindah(
+                    State.SELESAI,
+                    t,
+                    f"River 1 selesai ({cfg.durasi_selesai_river1:.1f}s setelah bola hilang)",
+                )
+                return self._cmd(t, 0.0, 0.0, self._catatan)
+        else:
+            self._river1_hilang_sejak = None
+        return None
+
     def _fase_gerbang(self, scene: Scene, vehicle: VehicleState, t: float, dt: float) -> Command:
         cfg = self.cfg
         if self._keluar_akhir_sejak is not None:
-            if (t - self._keluar_akhir_sejak) >= 2.8:
+            # Di River 1 arah pulang: total waktu setelah bola hilang = debounce_hilang + sisa_tunggu (1-2 detik)
+            target_tunggu = (
+                max(0.5, cfg.durasi_selesai_river1 - cfg.debounce_hilang)
+                if self._reverse_leg
+                else 2.8
+            )
+            if (t - self._keluar_akhir_sejak) >= target_tunggu:
                 self._keluar_akhir_sejak = None
                 if self._reverse_leg:
-                    pesan = f"Reverse river 3-2-1 selesai ({cfg.n_gerbang}/{cfg.n_gerbang})"
+                    pesan = f"Reverse river 3-2-1 selesai ({cfg.durasi_selesai_river1:.1f}s setelah bola River 1 hilang)"
                 else:
                     pesan = f"River selesai ({cfg.n_gerbang}/{cfg.n_gerbang})"
                 self._pindah(State.SELESAI, t, pesan)
@@ -396,6 +461,10 @@ class MissionController:
         cmd_fallback = self._cek_fallback_gerbang_terakhir(scene, t)
         if cmd_fallback is not None:
             return cmd_fallback
+
+        cmd_river1 = self._cek_selesai_river1_bola_hilang(scene, t)
+        if cmd_river1 is not None:
+            return cmd_river1
 
         if scene.satu_buoy is not None:
             self._gate_last_seen_t = t
@@ -652,6 +721,9 @@ class MissionController:
         if (t - self._waktu_mulai_tabrak) >= cfg.durasi_tabrak:
             if cfg.reverse_mission or cfg.reverse_only:
                 self._heading_balik_timur = (self._heading_tabrak + 180.0) % 360.0
+                self._biru_mundur_terlihat = scene.biru is not None
+                self._biru_mundur_lihat_t = t if scene.biru is not None else None
+                self._kuning_awal_streak = 0
                 self._pindah(State.REV_MUNDUR_BIRU, t, "Tabrak biru selesai -> mundur cari posisi aman")
                 return self._cmd(t, -cfg.laju_mundur_biru, 0.0, self._catatan)
             self._pindah(State.SELESAI, t, "Misi selesai")
@@ -665,6 +737,52 @@ class MissionController:
         return self._cmd(t, cfg.laju_tabrak, belok, "Tabrak biru")
 
     # ------------------------------------------ 5. Mode Reverse (Pulang 3-2-1)
+
+    @staticmethod
+    def _biru_di_depan_kuning(scene: Scene) -> bool:
+        """True bila di depan kapal ada bola biru dan di depannya lagi (lebih jauh) ada box kuning."""
+        if scene.biru is None or scene.kuning is None:
+            return False
+        biru_lebih_dekat = (
+            scene.biru.y2_ratio >= (scene.kuning.y2_ratio - 0.02)
+            or scene.biru.area_ratio >= (scene.kuning.area_ratio * 0.80)
+        )
+        biru_di_jalur_haluan = -0.60 < scene.biru.error_x < 0.70
+        return biru_lebih_dekat and biru_di_jalur_haluan
+
+    def _set_heading_pulang_dari_kuning(self, kuning: Detection, vehicle: VehicleState) -> None:
+        """Perbarui estimasi heading jalur pulang (Timur Laut ke bola hitam) bila start tanpa leg maju."""
+        if self._heading_sungai_maju is None:
+            hdg_kuning = (vehicle.heading + kuning.error_x * 32.0) % 360.0
+            self._heading_balik_timur = (hdg_kuning + 20.0) % 360.0
+
+    def _skip_ke_kuning_rev(self, kuning: Detection, vehicle: VehicleState, t: float) -> Command:
+        """Opsi 2: Box kuning sudah terdeteksi tanpa dihalangi biru -> skip mundur & orbit biru."""
+        cfg = self.cfg
+        self._set_heading_pulang_dari_kuning(kuning, vehicle)
+        self._foto_rev_tersimpan = False
+        self._reset_memori_kuning(vehicle.heading)
+        self._kuning_pernah_lihat = True
+        self._kuning_last_err = kuning.error_x
+        self._pindah(State.REV_ARAHKAN_KUNING, t, "Kuning terdeteksi -> skip mundur & orbit biru")
+        return self._cmd(t, cfg.laju_maju_arahkan_kuning, cfg.kp_kuning * kuning.error_x, self._catatan)
+
+    def _mulai_hindari_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        """Opsi 2 (Pengecualian): Biru menghalangi box kuning di belakangnya -> melambung kanan lalu masuk kiri."""
+        cfg = self.cfg
+        assert scene.kuning is not None
+        self._set_heading_pulang_dari_kuning(scene.kuning, vehicle)
+        self._hdg_sejajar_kuning = self._heading_balik_timur
+        self._hindari_tahap = 0
+        self._hindari_prev_hdg = vehicle.heading
+        self._hindari_akum_kanan = 0.0
+        self._hindari_lewat_t = None
+        self._hindari_tahap2_t = None
+        self._biru_hindar_dekat = scene.biru is not None and scene.biru.y2_ratio >= 0.60
+        self._biru_hindar_last_x = scene.biru.error_x if scene.biru is not None else 0.0
+        self._foto_rev_tersimpan = False
+        self._pindah(State.REV_HINDARI_BIRU, t, "Biru di depan kuning -> belok kanan melambung")
+        return self._cmd(t, cfg.laju_orbit_biru, cfg.laju_belok_orbit * 0.85, self._catatan)
 
     def _mulai_orbit_biru(self, vehicle: VehicleState, t: float) -> Command:
         cfg = self.cfg
@@ -680,18 +798,145 @@ class MissionController:
     def _fase_rev_mundur_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
         cfg = self.cfg
         durasi = t - (self._waktu_masuk_state or t)
+        opsi = cfg.rev_opsi.strip().lower()
+
+        if scene.kuning is not None:
+            self._kuning_awal_streak += 1
+        else:
+            self._kuning_awal_streak = 0
+
+        # Opsi 2: bila box kuning tiba-tiba terdeteksi, skip mundur/orbit (atau melambung kanan bila biru di depannya)
+        if opsi in ("auto", "2") and scene.kuning is not None and self._kuning_awal_streak >= 2:
+            if self._biru_di_depan_kuning(scene):
+                return self._mulai_hindari_biru(scene, vehicle, t)
+            return self._skip_ke_kuning_rev(scene.kuning, vehicle, t)
+
+        # Opsi 1: bila bola biru belum terdeteksi, mundur terus sampai terdeteksi (batas timeout 15-30 detik)
+        if scene.biru is not None and not self._biru_mundur_terlihat:
+            self._biru_mundur_terlihat = True
+            self._biru_mundur_lihat_t = t
+            if self._heading_sungai_maju is None:
+                self._heading_tabrak = vehicle.heading
+                self._heading_balik_timur = (vehicle.heading + 180.0) % 360.0
+
+        if not self._biru_mundur_terlihat:
+            if durasi >= cfg.timeout_mundur_biru:
+                return self._mulai_orbit_biru(vehicle, t)
+            return self._cmd(
+                t,
+                -cfg.laju_mundur_biru,
+                0.0,
+                f"Biru belum terdeteksi -> mundur ({durasi:.0f}/{cfg.timeout_mundur_biru:.0f}s)",
+            )
+
+        # Bola biru sudah terdeteksi -> pastikan jarak aman sebentar lalu lanjut putari bola biru
         aman_visual = (
             scene.biru is not None
             and scene.biru.area_ratio <= cfg.area_aman_mundur
             and scene.biru.y2_ratio <= 0.68
         )
-        if (durasi >= cfg.durasi_mundur_min and aman_visual) or durasi >= cfg.durasi_mundur_maks:
+        durasi_sejak_lihat = t - (self._biru_mundur_lihat_t or t)
+        if (durasi >= cfg.durasi_mundur_min and aman_visual) or durasi_sejak_lihat >= cfg.durasi_mundur_maks:
             return self._mulai_orbit_biru(vehicle, t)
-        return self._cmd(t, -cfg.laju_mundur_biru, 0.0, "Mundur dari bola biru")
+        return self._cmd(t, -cfg.laju_mundur_biru, 0.0, "Biru terdeteksi -> mundur jaga jarak aman")
+
+    def _fase_rev_hindari_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
+        """Hindari bola biru di depan box kuning: melambung kanan -> lewati sisi biru -> masuk kiri sejajar kuning."""
+        cfg = self.cfg
+        delta = selisih_heading(vehicle.heading, self._hindari_prev_hdg)
+        self._hindari_prev_hdg = vehicle.heading
+
+        ambil_foto = (
+            not self._foto_rev_tersimpan
+            and scene.kuning is not None
+            and scene.kuning.conf >= cfg.conf_foto
+            and scene.kuning.area_ratio >= cfg.area_foto * 0.75
+            and abs(scene.kuning.error_x) <= 0.40
+        )
+
+        # Tahap 0: Belok kanan melambung agar bola biru bergeser aman ke kiri haluan
+        if self._hindari_tahap == 0:
+            self._hindari_akum_kanan += max(0.0, delta)
+            if scene.biru is not None:
+                self._biru_hindar_last_x = scene.biru.error_x
+                if scene.biru.y2_ratio >= 0.60:
+                    self._biru_hindar_dekat = True
+                err_b = scene.biru.error_x - (-0.68)
+                belok = max(cfg.laju_belok_orbit * 0.70, cfg.kp_belok * err_b)
+            else:
+                belok = cfg.laju_belok_orbit * 0.85
+
+            biru_lewat_kiri = (
+                (scene.biru is None and self._biru_hindar_dekat and self._biru_hindar_last_x <= 0.0)
+                or (scene.biru is not None and scene.biru.error_x <= -0.58)
+            )
+            cukup_buka = self._hindari_akum_kanan >= cfg.sudut_melambung_kanan and (
+                scene.biru is None or scene.biru.error_x <= -0.45
+            )
+            if cukup_buka or (self._hindari_akum_kanan >= 22.0 and biru_lewat_kiri):
+                self._hindari_tahap = 1
+                self._hindari_lewat_t = t
+            return self._cmd(t, cfg.laju_orbit_biru, belok, "Melambung kanan hindari biru", ambil_foto=ambil_foto)
+
+        # Tahap 1: Pertahankan jalur melambung melewati sisi kanan bola biru sampai buritan aman
+        if self._hindari_tahap == 1:
+            if scene.biru is not None and scene.biru.error_x > -0.45:
+                self._hindari_lewat_t = t
+                err_b = scene.biru.error_x - (-0.68)
+                belok = max(18.0, cfg.kp_belok * err_b)
+                return self._cmd(t, cfg.laju_orbit_biru, belok, "Jaga jarak kanan dari bola biru", ambil_foto=ambil_foto)
+
+            if (t - (self._hindari_lewat_t or t)) >= cfg.durasi_melambung_biru:
+                self._hindari_tahap = 2
+                self._hindari_tahap2_t = t
+            else:
+                return self._cmd(t, cfg.laju_hitam, 0.0, "Maju melambung lewati bola biru", ambil_foto=ambil_foto)
+
+        # Tahap 2: Masuk kembali ke kiri agar sejajar di sisi kanan box kuning (kuning di kiri kapal)
+        if scene.biru is not None and scene.biru.error_x > -0.45:
+            self._hindari_tahap = 1
+            self._hindari_lewat_t = t
+            return self._cmd(t, cfg.laju_orbit_biru, 22.0, "Koreksi kanan hindari bola biru", ambil_foto=ambil_foto)
+
+        err_h = selisih_heading(self._hdg_sejajar_kuning, vehicle.heading)
+        belok = cfg.kp_heading * 1.4 * err_h
+        if scene.kuning is not None and scene.kuning.error_x > -0.35:
+            # Jaga agar kapal masuk di sebelah kanan box kuning (box kuning tetap di kiri ~ -0,42)
+            belok = max(belok, cfg.kp_kuning * (scene.kuning.error_x - (-0.42)))
+
+        dur_tahap2 = t - (self._hindari_tahap2_t or t)
+        kuning_di_sisi = scene.kuning is not None and (
+            scene.kuning.error_x <= -0.25 or scene.kuning.area_ratio >= cfg.area_foto
+        )
+        sejajar = (abs(err_h) <= 12.0 and (dur_tahap2 >= 2.0 or kuning_di_sisi)) or dur_tahap2 >= 4.5
+        if sejajar:
+            self._heading_balik_timur = self._hdg_sejajar_kuning
+            if self._foto_rev_tersimpan:
+                if scene.hitam is not None:
+                    self._hitam_dekat = scene.hitam.y2_ratio >= cfg.y_batas_hitam
+                    self._hitam_last_x = scene.hitam.error_x
+                    self._hitam_hilang_t = None
+                    self._pindah(State.REV_LEWATI_HITAM, t, "Sejajar kuning selesai -> lewati hitam")
+                    return self._cmd(t, cfg.laju_hitam * 0.7, 0.0, self._catatan)
+                self._pindah(State.REV_KEMBALI_KE_HITAM, t, "Sejajar kuning selesai -> lanjut ke hitam")
+                return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+
+            self._reset_memori_kuning(vehicle.heading)
+            self._pindah(State.REV_ARAHKAN_KUNING, t, "Sejajar di sisi box kuning -> foto & lanjut pulang")
+            return self._cmd(t, cfg.laju_maju_arahkan_kuning, 0.0, self._catatan, ambil_foto=ambil_foto)
+
+        return self._cmd(t, cfg.laju_orbit_biru, belok, "Masuk kiri sejajar box kuning", ambil_foto=ambil_foto)
 
     def _fase_rev_putari_biru(self, scene: Scene, vehicle: VehicleState, t: float) -> Command:
         """Manuver mengitari bola biru: buka haluan kiri 50 deg -> putar kanan ~230 deg balik arah."""
         cfg = self.cfg
+        opsi = cfg.rev_opsi.strip().lower()
+        if opsi in ("auto", "2") and scene.kuning is not None:
+            if self._biru_di_depan_kuning(scene) and self._orbit_akum_kanan < 60.0:
+                return self._mulai_hindari_biru(scene, vehicle, t)
+            if scene.biru is None and (opsi == "2" or self._orbit_akum_kanan >= 135.0):
+                return self._skip_ke_kuning_rev(scene.kuning, vehicle, t)
+
         delta = selisih_heading(vehicle.heading, self._orbit_prev_hdg)
         self._orbit_prev_hdg = vehicle.heading
 
@@ -729,6 +974,9 @@ class MissionController:
         if self._foto_rev_tersimpan:
             self._pindah(State.REV_KEMBALI_KE_HITAM, t, "Foto kuning (pulang) selesai -> cari hitam")
             return self._cmd(t, cfg.laju_kembali_biru, 0.0, self._catatan)
+
+        if cfg.rev_opsi.strip().lower() in ("auto", "2") and self._biru_di_depan_kuning(scene):
+            return self._mulai_hindari_biru(scene, vehicle, t)
 
         durasi = t - (self._waktu_masuk_state or t)
         self._akumulasi_cari_kuning += -selisih_heading(vehicle.heading, self._heading_prev_kuning)
@@ -842,12 +1090,15 @@ class MissionController:
                 # Aktifkan polaritas gerbang balik (Merah Kiri, Hijau Kanan) sebelum belok kanan
                 self._reverse_leg = True
                 self.gate_counter.reset_penuh()
+                self._river1_dekat_streak = 0
+                self._river1_pernah_dekat = False
+                self._river1_hilang_sejak = None
                 self._heading_prev_belok = vehicle.heading
                 self._akumulasi_belok_kanan = 0.0
                 self._heading_sungai_pulang = (
                     (self._heading_sungai_maju + 180.0) % 360.0
                     if self._heading_sungai_maju is not None
-                    else (self._heading_balik_timur + 90.0) % 360.0
+                    else (self._heading_balik_timur + 125.0) % 360.0
                 )
                 self._pindah(State.REV_BELOK_KANAN, t, "Hitam lewat aman di kanan -> belok kanan ke River 3")
                 return self._cmd(t, cfg.laju_saat_belok, cfg.laju_belok_kiri, self._catatan)
@@ -865,10 +1116,11 @@ class MissionController:
 
         gate_lurus = scene.gate is not None and abs(scene.gate.error_x) <= 0.38
         hdg_dekat = abs(selisih_heading(self._heading_sungai_pulang, vehicle.heading)) <= 10.0
+        batas_belok_maks = 105.0 if self._heading_sungai_maju is not None else 130.0
         selesai = (
             (self._akumulasi_belok_kanan >= 55.0 and gate_lurus)
             or (self._akumulasi_belok_kanan >= 65.0 and hdg_dekat)
-            or self._akumulasi_belok_kanan >= 100.0
+            or self._akumulasi_belok_kanan >= batas_belok_maks
         )
         if selesai:
             self._gate_last_seen_t = t
