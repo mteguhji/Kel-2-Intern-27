@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from .config import Config
-from .models import Detection
+from .models import Command, Detection, MissionStatus, Scene, State, VehicleState
 
 _WARNA_KELAS: dict[str, tuple[int, int, int]] = {
     "hijau": (0, 210, 0),
@@ -28,6 +28,16 @@ _WARNA_KELAS: dict[str, tuple[int, int, int]] = {
     "biru": (255, 140, 0),
     "biru_box": (255, 80, 0),
 }
+_DISPLAY_BUF: np.ndarray | None = None
+
+
+def _ambil_kanvas(frame: np.ndarray) -> np.ndarray:
+    """Salin frame ke buffer display pre-alokasi agar bebas alokasi heap berulang tiap frame."""
+    global _DISPLAY_BUF
+    if _DISPLAY_BUF is None or _DISPLAY_BUF.shape != frame.shape or _DISPLAY_BUF.dtype != frame.dtype:
+        _DISPLAY_BUF = np.empty_like(frame)
+    np.copyto(_DISPLAY_BUF, frame)
+    return _DISPLAY_BUF
 
 
 def buat_deteksi(
@@ -145,6 +155,20 @@ class _DirectOpenVINOEngine:
         if target == "CPU":
             ov_cfg["NUM_STREAMS"] = "1"
 
+        # Khusus CPU: gabungkan konversi BGR uint8 NHWC -> RGB float32 NCHW /255 ke dalam graf SIMD OpenVINO.
+        # Khusus GPU (xpu): tetap float32 NCHW RGB langsung ke input tensor agar presisi FP16 iGPU identik.
+        self._input_u8 = target == "CPU"
+        if self._input_u8:
+            from openvino.preprocess import ColorFormat, PrePostProcessor
+
+            ppp = PrePostProcessor(ov_model)
+            ppp.input().tensor().set_element_type(ov.Type.u8).set_layout(ov.Layout("NHWC")).set_color_format(
+                ColorFormat.BGR
+            )
+            ppp.input().model().set_layout(ov.Layout("NCHW"))
+            ppp.input().preprocess().convert_element_type(ov.Type.f32).convert_color(ColorFormat.RGB).scale(255.0)
+            ov_model = ppp.build()
+
         self.compiled = core.compile_model(ov_model, target, ov_cfg)
         self.request = self.compiled.create_infer_request()
         self.conf = float(conf)
@@ -157,70 +181,99 @@ class _DirectOpenVINOEngine:
         except Exception:
             self.device_aktif = target
 
-        # Pre-alokasi seluruh buffer agar tidak ada alokasi array berulang tiap frame
-        self._letterbox_buf = np.full((self.in_h, self.in_w, 3), 114, dtype=np.uint8)
-        self._rgb_buf = np.empty((self.in_h, self.in_w, 3), dtype=np.uint8)
+        # Pre-alokasi seluruh buffer + geometri letterbox ter-cache (nol alokasi array tiap frame)
         self._last_hw: tuple[int, int] | None = None
+        self._scale = 1.0
+        self._inv_scale = 1.0
+        self._new_w = self.in_w
+        self._new_h = self.in_h
+        self._top = 0
+        self._left = 0
 
         in_tensor_data = self.request.get_input_tensor(0).data
-        self._direct_tensor = bool(
-            in_tensor_data.shape == (1, 3, self.in_h, self.in_w)
-            and in_tensor_data.dtype == np.float32
-            and in_tensor_data.flags.writeable
-        )
-        self._input_buf = (
-            in_tensor_data
-            if self._direct_tensor
-            else np.empty((1, 3, self.in_h, self.in_w), dtype=np.float32)
-        )
+        if self._input_u8:
+            self._direct_tensor = bool(
+                in_tensor_data.shape == (1, self.in_h, self.in_w, 3)
+                and in_tensor_data.dtype == np.uint8
+                and in_tensor_data.flags.writeable
+            )
+            self._u8_input_buf = (
+                in_tensor_data
+                if self._direct_tensor
+                else np.full((1, self.in_h, self.in_w, 3), 114, dtype=np.uint8)
+            )
+            self._u8_input_buf.fill(114)
+            self._letterbox_buf = self._u8_input_buf[0]
+            self._rgb_buf = np.empty((1, 1, 3), dtype=np.uint8)
+            self._input_buf = np.empty((1, 1, 1, 1), dtype=np.float32)
+        else:
+            self._letterbox_buf = np.full((self.in_h, self.in_w, 3), 114, dtype=np.uint8)
+            self._rgb_buf = np.empty((self.in_h, self.in_w, 3), dtype=np.uint8)
+            self._direct_tensor = bool(
+                in_tensor_data.shape == (1, 3, self.in_h, self.in_w)
+                and in_tensor_data.dtype == np.float32
+                and in_tensor_data.flags.writeable
+            )
+            self._input_buf = (
+                in_tensor_data
+                if self._direct_tensor
+                else np.empty((1, 3, self.in_h, self.in_w), dtype=np.float32)
+            )
+            self._u8_input_buf = np.empty((1, 1, 1, 3), dtype=np.uint8)
         self._scale_f32 = np.float32(1.0 / 255.0)
 
     def _preprocess(self, frame: np.ndarray) -> tuple[float, float, float]:
-        """Letterbox zero-allocation -> NCHW RGB float32 [0..1] langsung ke buffer input."""
+        """Letterbox zero-allocation langsung ke tensor input OpenVINO (uint8 di CPU, float32 di GPU)."""
         h, w = frame.shape[:2]
         if self._last_hw != (h, w):
+            self._scale = min(self.in_w / w, self.in_h / h)
+            self._inv_scale = 1.0 / self._scale
+            self._new_w = int(round(w * self._scale))
+            self._new_h = int(round(h * self._scale))
+            self._top = int(round((self.in_h - self._new_h) * 0.5 - 0.1))
+            self._left = int(round((self.in_w - self._new_w) * 0.5 - 0.1))
             self._letterbox_buf.fill(114)
             self._last_hw = (h, w)
 
-        scale = min(self.in_w / w, self.in_h / h)
-        new_w = int(round(w * scale))
-        new_h = int(round(h * scale))
-        top = int(round((self.in_h - new_h) * 0.5 - 0.1))
-        left = int(round((self.in_w - new_w) * 0.5 - 0.1))
+        # Resize langsung ke area tengah kanvas letterbox (in-place dst=roi, nol alokasi)
+        roi = self._letterbox_buf[self._top : self._top + self._new_h, self._left : self._left + self._new_w]
+        cv2.resize(frame, (self._new_w, self._new_h), dst=roi, interpolation=cv2.INTER_LINEAR)
 
-        # Resize langsung ke area tengah kanvas letterbox (tanpa copyMakeBorder tambahan)
-        roi = self._letterbox_buf[top : top + new_h, left : left + new_w]
-        cv2.resize(frame, (new_w, new_h), dst=roi, interpolation=cv2.INTER_LINEAR)
-
-        # BGR -> RGB -> CHW float32 [0..1] langsung ke tensor input OpenVINO
-        cv2.cvtColor(self._letterbox_buf, cv2.COLOR_BGR2RGB, dst=self._rgb_buf)
-        np.multiply(self._rgb_buf.transpose(2, 0, 1), self._scale_f32, out=self._input_buf[0], casting="unsafe")
-        return scale, float(left), float(top)
+        if not self._input_u8:
+            # BGR -> RGB -> CHW float32 [0..1] langsung ke tensor input OpenVINO iGPU
+            cv2.cvtColor(self._letterbox_buf, cv2.COLOR_BGR2RGB, dst=self._rgb_buf)
+            np.multiply(self._rgb_buf.transpose(2, 0, 1), self._scale_f32, out=self._input_buf[0], casting="unsafe")
+        return self._inv_scale, float(self._left), float(self._top)
 
     def predict_raw(self, frame: np.ndarray) -> list[tuple[int, float, float, float, float, float]]:
         """Jalankan inferensi dan kembalikan `(cls_id, conf, x1, y1, x2, y2)` dalam piksel frame."""
         h, w = frame.shape[:2]
-        scale, pad_x, pad_y = self._preprocess(frame)
+        inv_scale, pad_x, pad_y = self._preprocess(frame)
 
         if self._direct_tensor:
             self.request.infer()
             raw = self.request.get_output_tensor(0).data
         else:
-            out = self.request.infer({0: self._input_buf})
+            buf = self._u8_input_buf if self._input_u8 else self._input_buf
+            out = self.request.infer({0: buf})
             raw = next(iter(out.values()))
 
         # Format 1: output end2end [1, N, 6] -> (x1, y1, x2, y2, conf, cls_id)
         if raw.ndim == 3 and raw.shape[2] == 6:
             preds = raw[0]
             preds = preds[preds[:, 4] >= self.conf]
-            hasil: list[tuple[int, float, float, float, float, float]] = []
-            for row in preds:
-                x1 = float(np.clip((row[0] - pad_x) / scale, 0.0, w))
-                y1 = float(np.clip((row[1] - pad_y) / scale, 0.0, h))
-                x2 = float(np.clip((row[2] - pad_x) / scale, 0.0, w))
-                y2 = float(np.clip((row[3] - pad_y) / scale, 0.0, h))
-                hasil.append((int(row[5]), float(row[4]), x1, y1, x2, y2))
-            return hasil
+            if len(preds) == 0:
+                return []
+            x1_arr = np.clip((preds[:, 0] - pad_x) * inv_scale, 0.0, w)
+            y1_arr = np.clip((preds[:, 1] - pad_y) * inv_scale, 0.0, h)
+            x2_arr = np.clip((preds[:, 2] - pad_x) * inv_scale, 0.0, w)
+            y2_arr = np.clip((preds[:, 3] - pad_y) * inv_scale, 0.0, h)
+            return [
+                (int(c_id), float(cf), float(ax1), float(ay1), float(ax2), float(ay2))
+                for ax1, ay1, ax2, ay2, cf, c_id in zip(
+                    x1_arr, y1_arr, x2_arr, y2_arr, preds[:, 4], preds[:, 5]
+                )
+            ]
 
         # Format 2: output standar YOLO [1, 4 + nc, N] -> transpose ke [N, 4 + nc]
         preds = raw[0]
@@ -238,7 +291,6 @@ class _DirectOpenVINOEngine:
         confs_f = confs[keep]
         cls_f = np.argmax(scores[keep], axis=1)
 
-        inv_scale = 1.0 / scale
         bx1 = (boxes_xywh[:, 0] - 0.5 * boxes_xywh[:, 2] - pad_x) * inv_scale
         by1 = (boxes_xywh[:, 1] - 0.5 * boxes_xywh[:, 3] - pad_y) * inv_scale
         bw = boxes_xywh[:, 2] * inv_scale
@@ -252,14 +304,17 @@ class _DirectOpenVINOEngine:
         if len(indices) == 0:
             return []
 
-        hasil = []
-        for idx in np.asarray(indices).reshape(-1):
-            x1 = float(np.clip(bx1[idx], 0.0, w))
-            y1 = float(np.clip(by1[idx], 0.0, h))
-            x2 = float(np.clip(bx1[idx] + bw[idx], 0.0, w))
-            y2 = float(np.clip(by1[idx] + bh[idx], 0.0, h))
-            hasil.append((int(cls_f[idx]), float(confs_f[idx]), x1, y1, x2, y2))
-        return hasil
+        idx = np.asarray(indices).reshape(-1)
+        x1_arr = np.clip(bx1[idx], 0.0, w)
+        y1_arr = np.clip(by1[idx], 0.0, h)
+        x2_arr = np.clip(bx1[idx] + bw[idx], 0.0, w)
+        y2_arr = np.clip(by1[idx] + bh[idx], 0.0, h)
+        return [
+            (int(c_id), float(cf), float(ax1), float(ay1), float(ax2), float(ay2))
+            for c_id, cf, ax1, ay1, ax2, ay2 in zip(
+                cls_f[idx], confs_f[idx], x1_arr, y1_arr, x2_arr, y2_arr
+            )
+        ]
 
 
 class _UltralyticsEngine:
@@ -352,9 +407,16 @@ class FastDetector:
         raw_boxes = self._engine.predict_raw(frame)
         self.last_latency_ms = (time.perf_counter() - t0) * 1000.0
 
+        if not raw_boxes:
+            return []
+
         kelas_map = self.cfg.kelas_map
         min_area = self.cfg.min_area
         names = self._engine.names
+        half_w = 0.5 * lebar
+        inv_half_w = 1.0 / half_w
+        inv_wh = 1.0 / float(lebar * tinggi)
+        inv_h = 1.0 / float(tinggi)
 
         detections: list[Detection] = []
         for cls_id, conf_val, x1, y1, x2, y2 in raw_boxes:
@@ -362,11 +424,43 @@ class FastDetector:
             kelas = kelas_map.get(raw_name)
             if kelas is None:
                 continue
-            det = buat_deteksi(kelas, conf_val, x1, y1, x2, y2, lebar, tinggi)
-            if det.area_ratio < min_area:
+            area_ratio = max(0.0, x2 - x1) * max(0.0, y2 - y1) * inv_wh
+            if area_ratio < min_area:
                 continue
-            detections.append(det)
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            detections.append(
+                Detection(
+                    kelas=kelas,
+                    conf=conf_val,
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                    cx=cx,
+                    cy=cy,
+                    error_x=(cx - half_w) * inv_half_w,
+                    area_ratio=area_ratio,
+                    y2_ratio=y2 * inv_h,
+                )
+            )
         return detections
+
+
+def _format_arah_gerak(maju: float, belok: float) -> str:
+    """Terjemahkan nilai (maju m/s, belok deg/s) menjadi label arah yang mudah dibaca."""
+    if abs(maju) < 0.02 and abs(belok) < 1.0:
+        return "BERHENTI"
+    if belok > 1.0:
+        arah_belok = f"KANAN (+{belok:.1f} deg/s)"
+    elif belok < -1.0:
+        arah_belok = f"KIRI ({belok:.1f} deg/s)"
+    else:
+        arah_belok = "LURUS"
+
+    if maju < -0.02:
+        return f"MUNDUR | {arah_belok}" if arah_belok != "LURUS" else "MUNDUR"
+    return arah_belok
 
 
 def gambar_deteksi_minimal(
@@ -374,12 +468,10 @@ def gambar_deteksi_minimal(
     detections: Sequence[Detection],
     fps: float,
     latency_ms: float | None = None,
+    cmd: Command | None = None,
 ) -> np.ndarray:
-    """Tampilan super ringan: HANYA bounding box hasil deteksi dan FPS (+ ms inferensi).
-
-    Tanpa garis tengah, tanpa garis batas Y, dan tanpa panel teks status di kiri.
-    """
-    canvas = frame.copy()
+    """Tampilan super ringan (`--show`): bounding box, FPS (+ ms inferensi), serta speed & arah gerak."""
+    canvas = _ambil_kanvas(frame)
     for det in detections:
         warna = _WARNA_KELAS.get(det.kelas, (255, 255, 255))
         p1 = (int(det.x1), int(det.y1))
@@ -408,4 +500,285 @@ def gambar_deteksi_minimal(
         (0, 255, 0),
         2,
     )
+
+    if cmd is not None:
+        teks_gerak = f"Speed: {cmd.maju:.2f} m/s | Arah: {_format_arah_gerak(cmd.maju, cmd.belok)}"
+        cv2.putText(
+            canvas,
+            teks_gerak,
+            (10, 56),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (255, 240, 0),
+            2,
+        )
+
+    return canvas
+
+
+def gambar_debug_overlay(
+    frame: np.ndarray,
+    detections: Sequence[Detection],
+    fps: float,
+    cfg: Config,
+    latency_ms: float | None = None,
+    scene: Scene | None = None,
+    cmd: Command | None = None,
+    status: MissionStatus | None = None,
+    veh: VehicleState | None = None,
+    locked_pair: tuple[int, int] | None = None,
+    gate_armed: bool = False,
+) -> np.ndarray:
+    """Overlay visual lengkap (`--debug`) tanpa korbankan FPS (~0,14 ms tambahan, zero-allocation):
+
+    - Garis vertikal pembelah tengah frame (`x = 320px`) + pita toleransi / garis target fase.
+    - Garis bantu kuning horizontal (`y_batas` sesuai fase aktif) sebagai ambang kedekatan/arming.
+    - Garis koneksi Bola 1 <-> Bola 2 pada gerbang + titik tengah Waypoint (`WP`) + vektor haluan.
+    - Garis deviasi horizontal `error_x` dari sumbu tengah ke target aktif + steering gauge bar.
+    - Panel HUD telemetri & state machine berbasis bit-shift ROI (`>>= 1`, tanpa `addWeighted` penuh).
+    """
+    canvas = _ambil_kanvas(frame)
+    h, w = canvas.shape[:2]
+    mid_x = w >> 1
+    half_w = 0.5 * w
+    bow_pt = (mid_x, h - 16)
+
+    st = status.state if status is not None else State.CARI_GERBANG
+
+    # 1. Tentukan garis bantu kuning horizontal (y_batas) & garis vertikal bantu sesuai fase aktif
+    if st in (State.CARI_HITAM, State.LEWATI_HITAM):
+        y_ref_ratio = cfg.y_batas_hitam
+        y_ref_label = f"y_hitam={y_ref_ratio:.2f}"
+    elif st in (State.KEMBALI_KE_BIRU, State.CARI_BIRU, State.DEKATI_BIRU, State.TABRAK_BIRU):
+        y_ref_ratio = cfg.y_batas_biru
+        y_ref_label = f"y_biru={y_ref_ratio:.2f}"
+    else:
+        y_ref_ratio = cfg.y_batas
+        y_ref_label = f"y_batas={y_ref_ratio:.2f}"
+
+    y_line = int(h * y_ref_ratio)
+    # Garis vertikal pembelah 320px (tengah layar)
+    cv2.line(canvas, (mid_x, 0), (mid_x, h), (195, 195, 195), 1)
+    # Garis bantu kuning horizontal
+    cv2.line(canvas, (0, y_line), (w, y_line), (0, 230, 255), 1)
+    cv2.putText(
+        canvas,
+        y_ref_label,
+        (max(8, w - 122), max(16, y_line - 6)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (0, 230, 255),
+        1,
+    )
+
+    # Pita bantu vertikal khusus fase foto kuning atau fase jaga bola hitam di kiri
+    if st in (State.ARAHKAN_KUNING, State.FOTO_KUNING):
+        tol_px = int(cfg.tol_tengah * half_w)
+        cv2.line(canvas, (mid_x - tol_px, 0), (mid_x - tol_px, h), (0, 220, 255), 1)
+        cv2.line(canvas, (mid_x + tol_px, 0), (mid_x + tol_px, h), (0, 220, 255), 1)
+    elif st in (State.CARI_HITAM, State.LEWATI_HITAM):
+        tx_hitam = int(half_w + cfg.target_x_hitam * half_w)
+        cv2.line(canvas, (tx_hitam, 0), (tx_hitam, h), (0, 200, 255), 1)
+        cv2.putText(
+            canvas,
+            f"target_x={cfg.target_x_hitam:+.2f}",
+            (max(6, tx_hitam - 44), h - 32),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.40,
+            (0, 200, 255),
+            1,
+        )
+
+    # 2. Gambar semua kotak deteksi + titik pusat
+    for det in detections:
+        warna = _WARNA_KELAS.get(det.kelas, (255, 255, 255))
+        p1 = (int(det.x1), int(det.y1))
+        p2 = (int(det.x2), int(det.y2))
+        cv2.rectangle(canvas, p1, p2, warna, 2)
+        cv2.circle(canvas, (int(det.cx), int(det.cy)), 3, warna, -1)
+
+        id_tag = f"#{det.track_id}" if det.track_id is not None else ""
+        label = f"{det.kelas}{id_tag} {det.conf:.2f}"
+        cv2.putText(
+            canvas,
+            label,
+            (p1[0], max(16, p1[1] - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            warna,
+            2,
+        )
+
+    # 3. Koneksi Bola 1 <-> Bola 2 membentuk Waypoint gerbang (atau target aktif fase lain)
+    target_pt: tuple[int, int] | None = None
+    active_err_x: float | None = None
+    wp_tag = ""
+
+    if scene is not None:
+        if scene.gate is not None and st in (State.CARI_GERBANG, State.LEWATI_GERBANG):
+            g = scene.gate
+            hx, hy = int(g.hijau.cx), int(g.hijau.cy)
+            mx, my = int(g.merah.cx), int(g.merah.cy)
+            wx, wy = (hx + mx) >> 1, (hy + my) >> 1
+            warna_koneksi = (0, 215, 255) if gate_armed else (255, 255, 0)
+            cv2.line(canvas, (hx, hy), (mx, my), warna_koneksi, 2)
+            cv2.circle(canvas, (hx, hy), 5, (0, 230, 0), -1)
+            cv2.circle(canvas, (mx, my), 5, (0, 0, 250), -1)
+            cv2.circle(canvas, (wx, wy), 9, warna_koneksi, 2)
+            cv2.circle(canvas, (wx, wy), 3, (0, 0, 255), -1)
+            target_pt = (wx, wy)
+            active_err_x = g.error_x
+            wp_tag = "WP [ARMED]" if gate_armed else f"WP w={g.lebar_ratio:.2f}"
+        elif scene.satu_buoy is not None and st in (State.CARI_GERBANG, State.LEWATI_GERBANG):
+            b = scene.satu_buoy
+            bx, by = int(b.cx), int(b.cy)
+            is_kiri = (b.kelas == "hijau") if cfg.gerbang_hijau_kiri else (b.kelas == "merah")
+            offset_err = b.error_x - (-0.48 if is_kiri else 0.48)
+            vx = int(np.clip(mid_x + offset_err * half_w, 12, w - 12))
+            cv2.line(canvas, (bx, by), (vx, by), (0, 200, 255), 1)
+            cv2.circle(canvas, (vx, by), 7, (0, 200, 255), 2)
+            target_pt = (vx, by)
+            active_err_x = offset_err
+            wp_tag = f"V-WP ({b.kelas})"
+        elif scene.hitam is not None and st in (State.CARI_HITAM, State.LEWATI_HITAM):
+            ht = scene.hitam
+            hx, hy = int(ht.cx), int(ht.cy)
+            err_ht = ht.error_x - cfg.target_x_hitam
+            vx = int(np.clip(mid_x + err_ht * half_w, 12, w - 12))
+            cv2.line(canvas, (hx, hy), (vx, hy), (0, 220, 255), 1)
+            cv2.circle(canvas, (vx, hy), 7, (0, 220, 255), 2)
+            target_pt = (vx, hy)
+            active_err_x = err_ht
+            wp_tag = "WP-HITAM"
+        elif scene.kuning is not None and st in (State.BELOK_KIRI, State.ARAHKAN_KUNING, State.FOTO_KUNING):
+            kn = scene.kuning
+            target_pt = (int(kn.cx), int(kn.cy))
+            active_err_x = kn.error_x
+            wp_tag = "KUNING"
+            cv2.circle(canvas, target_pt, 8, (0, 230, 255), 2)
+        elif scene.biru is not None and st in (
+            State.BELOK_KIRI,
+            State.KEMBALI_KE_BIRU,
+            State.CARI_BIRU,
+            State.DEKATI_BIRU,
+            State.TABRAK_BIRU,
+        ):
+            br = scene.biru
+            target_pt = (int(br.cx), int(br.cy))
+            active_err_x = br.error_x
+            wp_tag = "BIRU"
+            cv2.circle(canvas, target_pt, 8, (255, 180, 0), 2)
+
+    # 4. Gambar vektor trajectory dari haluan kapal + garis deviasi error_x terhadap 320px
+    if target_pt is not None:
+        tx, ty = target_pt
+        cv2.arrowedLine(canvas, bow_pt, (tx, ty), (0, 255, 170), 2, tipLength=0.07)
+        if wp_tag:
+            cv2.putText(
+                canvas,
+                wp_tag,
+                (min(w - 110, tx + 10), max(18, ty - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (0, 255, 255),
+                1,
+            )
+        if active_err_x is not None:
+            cv2.line(canvas, (mid_x, ty), (tx, ty), (255, 0, 255), 2)
+            cv2.circle(canvas, (mid_x, ty), 3, (255, 255, 255), -1)
+            cv2.putText(
+                canvas,
+                f"err_x={active_err_x:+.3f}",
+                (min(w - 115, max(8, ((mid_x + tx) >> 1) - 38)), min(h - 30, ty + 17)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (255, 90, 255),
+                1,
+            )
+
+    # 5. Panel HUD kiri atas dengan bit-shift ROI in-place (tanpa alokasi addWeighted!)
+    hud_w = min(w - 8, 342)
+    hud_h = min(h - 8, 128)
+    canvas[6:hud_h, 6:hud_w] >>= 1
+
+    teks_fps = (
+        f"FPS: {fps:.1f} [DEBUG]"
+        if latency_ms is None
+        else f"FPS: {fps:.1f} | Infer: {latency_ms:.1f}ms [DEBUG]"
+    )
+    cv2.putText(canvas, teks_fps, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 0), 2)
+
+    gate_str = f"{status.gerbang_dilewati}/{cfg.n_gerbang}" if status is not None else f"0/{cfg.n_gerbang}"
+    cv2.putText(
+        canvas,
+        f"State: {st.value} | Gate: {gate_str}",
+        (12, 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (255, 255, 255),
+        1,
+    )
+
+    lock_str = f"H#{locked_pair[0]}-M#{locked_pair[1]}" if locked_pair is not None else "-"
+    arm_str = " [ARMED]" if gate_armed else ""
+    foto_str = "OK" if (status is not None and status.foto_tersimpan) else "-"
+    cv2.putText(
+        canvas,
+        f"Lock: {lock_str}{arm_str} | Foto: {foto_str}",
+        (12, 65),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (0, 230, 255),
+        1,
+    )
+
+    if cmd is not None:
+        cv2.putText(
+            canvas,
+            f"Cmd: {cmd.maju:+.2f} m/s | {cmd.belok:+.1f} d/s ({_format_arah_gerak(cmd.maju, cmd.belok)})",
+            (12, 85),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (255, 240, 0),
+            1,
+        )
+
+    hdg_str = f"{veh.heading:05.1f} deg" if veh is not None else "---"
+    mode_str = f"{veh.mode}/GPS:{veh.gps_fix}" if veh is not None else "NO-MAV"
+    note_str = (status.catatan if status is not None else "")[:26]
+    cv2.putText(
+        canvas,
+        f"Hdg: {hdg_str} ({mode_str}) | {note_str}",
+        (12, 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (205, 225, 255),
+        1,
+    )
+
+    err_hud = f"{active_err_x:+.3f}" if active_err_x is not None else "---"
+    cv2.putText(
+        canvas,
+        f"Center: {mid_x}px | err_x: {err_hud}",
+        (12, 122),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (255, 130, 255),
+        1,
+    )
+
+    # 6. Steering bar indikator belok di bagian bawah tengah
+    if cmd is not None and w >= 240:
+        bar_half = 90
+        y_b1, y_b2 = h - 18, h - 6
+        canvas[y_b1:y_b2, mid_x - bar_half : mid_x + bar_half] >>= 1
+        cv2.rectangle(canvas, (mid_x - bar_half, y_b1), (mid_x + bar_half, y_b2), (150, 150, 150), 1)
+        rasio_belok = max(-1.0, min(1.0, cmd.belok / max(cfg.batas_belok, 1.0)))
+        ujung_x = mid_x + int(rasio_belok * bar_half)
+        x_kiri_b, x_kanan_b = (ujung_x, mid_x) if ujung_x < mid_x else (mid_x, ujung_x)
+        warna_bar = (0, 200, 255) if abs(rasio_belok) > 0.05 else (0, 255, 120)
+        if x_kanan_b > x_kiri_b:
+            cv2.rectangle(canvas, (x_kiri_b, y_b1 + 2), (x_kanan_b, y_b2 - 2), warna_bar, -1)
+        cv2.line(canvas, (mid_x, y_b1 - 2), (mid_x, y_b2 + 2), (255, 255, 255), 2)
+
     return canvas

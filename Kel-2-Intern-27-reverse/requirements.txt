@@ -1,0 +1,6 @@
+# Dependensi ringan khusus runtime Kel-2-Intern-27 di Intel NUC (Direct OpenVINO, tanpa PyTorch/Ultralytics)
+pymavlink==2.4.50
+pyserial==3.5
+opencv-python>=4.8.0
+numpy>=1.24.0
+openvino>=2024.0.0

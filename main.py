@@ -17,6 +17,9 @@ Contoh pemakaian:
 
     # Tes di SITL + preview minimal (hanya kotak deteksi & FPS)
     python3 main.py --camera 0 --show
+
+    # Mode visual debugging lengkap (garis tengah 320px, garis kuning y_batas, koneksi waypoint gerbang, error_x)
+    python3 main.py --camera 0 --debug
 """
 
 from __future__ import annotations
@@ -38,9 +41,9 @@ if str(ROOT_DIR) not in sys.path:
 
 from kapal.camera import ThreadedCamera  # noqa: E402
 from kapal.config import Config  # noqa: E402
-from kapal.detector import FastDetector, gambar_deteksi_minimal  # noqa: E402
+from kapal.detector import FastDetector, gambar_debug_overlay, gambar_deteksi_minimal  # noqa: E402
 from kapal.mission import MissionController  # noqa: E402
-from kapal.models import Command, Detection, MissionStatus, State, VehicleState  # noqa: E402
+from kapal.models import Command, Detection, MissionStatus, Scene, State, VehicleState  # noqa: E402
 from kapal.tracker import BuoyTracker, GateEstimator  # noqa: E402
 from kapal.vehicle import VehicleController, VehicleError  # noqa: E402
 
@@ -52,12 +55,14 @@ class AutonomousBoatRunner:
         self,
         cfg: Config,
         show: bool = False,
+        debug: bool = False,
         dry_run: bool = False,
         no_mavlink: bool = False,
         no_confirm: bool = False,
     ) -> None:
         self.cfg = cfg
-        self.show = bool(show)
+        self.debug = bool(debug)
+        self.show = bool(show) or self.debug
         self.dry_run = bool(dry_run) or bool(no_mavlink)
         self.no_mavlink = bool(no_mavlink)
         self.no_confirm = bool(no_confirm)
@@ -170,7 +175,7 @@ class AutonomousBoatRunner:
         frame: np.ndarray,
         t_frame: float,
         veh: VehicleState,
-    ) -> tuple[list[Detection], Command, MissionStatus]:
+    ) -> tuple[list[Detection], Scene, Command, MissionStatus]:
         """Jalankan pipeline visi -> tracker -> estimator gerbang -> state machine misi."""
         assert self.detector is not None
         raw_dets = self.detector.detect(frame)
@@ -188,7 +193,7 @@ class AutonomousBoatRunner:
         self._frame_count += 1
         self._total_infer_ms += lat_ms
         self._infer_ms_smooth = lat_ms if self._infer_ms_smooth == 0.0 else (0.9 * self._infer_ms_smooth + 0.1 * lat_ms)
-        return dets, cmd, status
+        return dets, scene, cmd, status
 
     def _cetak_status_bila_berubah(self, status: MissionStatus) -> None:
         log_key = (status.state, status.gerbang_dilewati)
@@ -196,8 +201,16 @@ class AutonomousBoatRunner:
             print(f"[{status.state.value}] gerbang={status.gerbang_dilewati}/{self.cfg.n_gerbang} | {status.catatan}")
             self._prev_log_key = log_key
 
-    def _tampilkan_preview(self, frame: np.ndarray, dets: Sequence[Detection]) -> bool:
-        """Tampilkan jendela minimal (hanya kotak deteksi + FPS/ms) dan log performa tiap 1 detik."""
+    def _tampilkan_preview(
+        self,
+        frame: np.ndarray,
+        dets: Sequence[Detection],
+        scene: Scene,
+        cmd: Command,
+        status: MissionStatus,
+        veh: VehicleState,
+    ) -> bool:
+        """Tampilkan jendela minimal (`--show`) atau overlay visual lengkap (`--debug`) tanpa drop FPS."""
         now_perf = time.perf_counter()
         dt = max(now_perf - self._prev_perf, 1e-6)
         self._prev_perf = now_perf
@@ -212,7 +225,24 @@ class AutonomousBoatRunner:
                 f"inferensi={self._infer_ms_smooth:.1f} ms (maks ~{maks_fps:.0f} FPS)"
             )
 
-        tampilan = gambar_deteksi_minimal(frame, dets, self._fps_smooth, latency_ms=self._infer_ms_smooth)
+        if self.debug:
+            tampilan = gambar_debug_overlay(
+                frame,
+                dets,
+                self._fps_smooth,
+                cfg=self.cfg,
+                latency_ms=self._infer_ms_smooth,
+                scene=scene,
+                cmd=cmd,
+                status=status,
+                veh=veh,
+                locked_pair=self.mission.locked_pair,
+                gate_armed=self.mission.gate_armed,
+            )
+        else:
+            tampilan = gambar_deteksi_minimal(
+                frame, dets, self._fps_smooth, latency_ms=self._infer_ms_smooth, cmd=cmd
+            )
         cv2.imshow("Kel-2-Intern-27", tampilan)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             print("Dihentikan lewat tombol Q.")
@@ -262,7 +292,7 @@ class AutonomousBoatRunner:
                     time.sleep(0.02)
                     continue
 
-                dets, cmd, status = self._proses_frame(frame, t_frame, veh)
+                dets, scene, cmd, status = self._proses_frame(frame, t_frame, veh)
 
                 if cmd.ambil_foto:
                     foto_path = self._simpan_foto_kuning(frame)
@@ -275,7 +305,7 @@ class AutonomousBoatRunner:
 
                 self._cetak_status_bila_berubah(status)
 
-                if self.show and not self._tampilkan_preview(frame, dets):
+                if self.show and not self._tampilkan_preview(frame, dets, scene, cmd, status, veh):
                     break
 
                 if status.state in (State.SELESAI, State.FAILSAFE_BERHENTI):
@@ -323,7 +353,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--river-only", action="store_true", help="Selesai otomatis setelah 3 gerbang river")
     p.add_argument("--start", type=float, default=cfg.video_start_sec, help="Detik awal bila memakai video")
     p.add_argument("--speed", type=float, default=cfg.video_speed, help="Kecepatan video (1.0=real-time, 0=tanpa skip)")
-    p.add_argument("--show", action="store_true", help="Tampilkan preview minimal (hanya kotak deteksi + FPS/ms)")
+    p.add_argument("--show", action="store_true", help="Tampilkan preview minimal (kotak deteksi, FPS/ms, speed & arah gerak)")
+    p.add_argument(
+        "--debug",
+        action="store_true",
+        help="Tampilkan GUI debug lengkap (garis 320px, garis kuning y_batas, koneksi waypoint gerbang, error_x, HUD)",
+    )
     p.add_argument("--dry-run", action="store_true", help="Hubungkan MAVLink tanpa arm/gerak")
     p.add_argument("--no-mavlink", action="store_true", help="Jalankan tanpa koneksi MAVLink/SITL")
     p.add_argument("--no-confirm", action="store_true", help="Lewati konfirmasi YA untuk serial Pixhawk")
@@ -350,6 +385,7 @@ def main() -> int:
     runner = AutonomousBoatRunner(
         cfg=cfg,
         show=args.show,
+        debug=args.debug,
         dry_run=args.dry_run,
         no_mavlink=args.no_mavlink,
         no_confirm=args.no_confirm,

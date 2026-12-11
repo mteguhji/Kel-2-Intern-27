@@ -1,0 +1,29 @@
+description: Ultralytics YOLO26n model trained on /datasets/kapal2v1700-273c3ee6/data.yaml
+author: Ultralytics
+date: "2026-12-07T14:10:26.147991+00:00"
+version: "8.4.228"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+head: Detect
+batch: 1
+imgsz:
+- 512
+- 512
+names:
+  0: Ball Black
+  1: Ball_Blue
+  2: Ball_Green
+  3: Ball_Red
+  4: Blue_Box
+  5: Yellow_Box
+args:
+  data: null
+  batch: 1
+  fraction: 1.0
+  quantize: 32
+  nms: null
+  dynamic: false
+channels: 3
+end2end: false

@@ -45,6 +45,8 @@ class MissionController:
         self._waktu_lewat_gerbang = -math.inf
         self._hitam_konsisten = 0
         self._hitam_konsisten_sejak: float | None = None
+        self._keluar_akhir_sejak: float | None = None
+        self._heading_keluar_akhir = 0.0
 
         # Memori Fase 2 (Bola Hitam & Belok Kiri)
         self._hitam_dekat = False
@@ -84,6 +86,10 @@ class MissionController:
     @property
     def passed_ids(self) -> set[tuple[str, int]]:
         return self.gate_counter.passed_ids
+
+    @property
+    def gate_armed(self) -> bool:
+        return self.gate_counter.armed
 
     def konfirmasi_foto(self, berhasil: bool) -> None:
         """Dipanggil runner setelah frame foto kuning berhasil disimpan ke disk."""
@@ -182,13 +188,15 @@ class MissionController:
 
     # ------------------------------------------------------------ 1. Fase River
 
-    def _selesai_satu_gerbang(self, t: float) -> Command:
+    def _selesai_satu_gerbang(self, vehicle: VehicleState, t: float) -> Command:
         cfg = self.cfg
         self._waktu_lewat_gerbang = t
         if self.gate_counter.count >= cfg.n_gerbang:
             if cfg.river_only:
-                self._pindah(State.SELESAI, t, f"River selesai ({cfg.n_gerbang}/{cfg.n_gerbang})")
-                return self._cmd(t, 0.0, 0.0, self._catatan)
+                self._keluar_akhir_sejak = t
+                self._heading_keluar_akhir = vehicle.heading
+                self._catatan = f"Dorong tuntas keluar gerbang {cfg.n_gerbang}/{cfg.n_gerbang}"
+                return self._cmd(t, cfg.laju_gerbang * 0.95, 0.0, self._catatan)
             self._pindah(State.CARI_HITAM, t, "3 gerbang lewat, cari bola hitam")
             return self._cmd(t, cfg.laju_hitam * 0.6, 0.0, self._catatan)
         self._pindah(State.CARI_GERBANG, t, f"Gerbang {self.gate_counter.count}/{cfg.n_gerbang} lewat")
@@ -226,8 +234,41 @@ class MissionController:
             return self._cmd(t, cfg.laju_hitam * 0.6, 0.0, self._catatan)
         return None
 
+    def _kendali_satu_buoy(self, buoy: Detection, t: float) -> Command:
+        """Kendali aman saat hanya 1 bola gerbang terlihat: hindari tabrak haluan & cari pasangan."""
+        cfg = self.cfg
+        is_buoy_kiri = (buoy.kelas == "hijau") if cfg.gerbang_hijau_kiri else (buoy.kelas == "merah")
+        target_x = -0.48 if is_buoy_kiri else 0.48
+        arah_cari = 1.0 if is_buoy_kiri else -1.0
+        self._last_gate_err = arah_cari * 0.4
+
+        mengancam_haluan = (
+            (is_buoy_kiri and buoy.error_x > -0.32)
+            or (not is_buoy_kiri and buoy.error_x < 0.32)
+            or buoy.y2_ratio >= 0.62
+        )
+        if mengancam_haluan:
+            err = buoy.error_x - target_x
+            belok = cfg.kp_belok * err
+            if (is_buoy_kiri and buoy.error_x > -0.32 and belok < 0.0) or (
+                not is_buoy_kiri and buoy.error_x < 0.32 and belok > 0.0
+            ):
+                belok = arah_cari * cfg.belok_nudge
+            maju = cfg.laju_nudge * max(0.45, 1.0 - 0.6 * abs(err))
+            return self._cmd(t, maju, belok, f"Hindari & cari pasangan {buoy.kelas}")
+
+        return self._cmd(t, cfg.laju_nudge, arah_cari * cfg.belok_nudge * 0.75, f"Nudge cari pasangan {buoy.kelas}")
+
     def _fase_gerbang(self, scene: Scene, vehicle: VehicleState, t: float, dt: float) -> Command:
         cfg = self.cfg
+        if self._keluar_akhir_sejak is not None:
+            if (t - self._keluar_akhir_sejak) >= 2.8:
+                self._keluar_akhir_sejak = None
+                self._pindah(State.SELESAI, t, f"River selesai ({cfg.n_gerbang}/{cfg.n_gerbang})")
+                return self._cmd(t, 0.0, 0.0, self._catatan)
+            err_h = selisih_heading(self._heading_keluar_akhir, vehicle.heading)
+            return self._cmd(t, cfg.laju_gerbang * 0.95, cfg.kp_heading * err_h, "Dorong keluar gerbang akhir")
+
         counted = self.gate_counter.update(scene, vehicle, t)
 
         if scene.gate is not None:
@@ -238,7 +279,7 @@ class MissionController:
                 self._pindah(State.LEWATI_GERBANG, t, "Mengikuti gerbang")
 
             if counted:
-                return self._selesai_satu_gerbang(t)
+                return self._selesai_satu_gerbang(vehicle, t)
 
             # Abaikan pasangan silang saat sedang tepat di mulut gerbang (armed)
             dy_g = abs(scene.gate.hijau.y2_ratio - scene.gate.merah.y2_ratio)
@@ -265,22 +306,18 @@ class MissionController:
         if counted:
             self._hitam_konsisten = 0
             self._hitam_konsisten_sejak = None
-            return self._selesai_satu_gerbang(t)
+            return self._selesai_satu_gerbang(vehicle, t)
 
         cmd_fallback = self._cek_fallback_gerbang_terakhir(scene, t)
         if cmd_fallback is not None:
             return cmd_fallback
 
-        # Terlihat 1 bola gerbang saja -> nudge ke arah sisi pasangannya
+        # Terlihat 1 bola gerbang saja -> hindari haluan & nudge ke arah sisi pasangannya
         if scene.satu_buoy is not None:
-            buoy = scene.satu_buoy
             self._gate_last_seen_t = t
             if self.gate_counter.armed:
                 return self._cmd(t, cfg.laju_gerbang * 0.7, 0.0, "Melintasi gerbang, tahan lurus")
-            lihat_hijau = buoy.kelas == "hijau"
-            arah = (1.0 if lihat_hijau else -1.0) if cfg.gerbang_hijau_kiri else (-1.0 if lihat_hijau else 1.0)
-            self._last_gate_err = arah * 0.4
-            return self._cmd(t, cfg.laju_nudge, arah * cfg.belok_nudge, f"Nudge cari pasangan {buoy.kelas}")
+            return self._kendali_satu_buoy(scene.satu_buoy, t)
 
         # Gerbang hilang sementara -> tahan arah sebentar sebelum masuk mode scan
         if self._state == State.LEWATI_GERBANG:

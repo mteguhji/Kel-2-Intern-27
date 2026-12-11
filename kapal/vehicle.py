@@ -118,10 +118,7 @@ class VehicleController:
         self._reader_thread.start()
         self._sender_thread.start()
 
-        try:
-            self._minta_telemetri(self.cfg.telemetri_hz)
-        except VehicleError:
-            pass
+        self._minta_telemetri(self.cfg.telemetri_hz)
 
     def stop(self) -> None:
         """Hentikan thread I/O dan tutup koneksi MAVLink dengan rapi."""
@@ -278,7 +275,8 @@ class VehicleController:
                     self._tandai_terputus()
                     break
 
-            self._stop_event.wait(periode)
+            sisa = max(0.002, periode - (time.monotonic() - now))
+            self._stop_event.wait(sisa)
 
     # ------------------------------------------------------------ API Publik
 
@@ -333,13 +331,16 @@ class VehicleController:
     def _minta_telemetri(self, hz: float) -> None:
         interval_us = 1e6 / max(hz, 1.0)
         for msg_id in (
+            mavlink.MAVLINK_MSG_ID_ATTITUDE,
             mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
             mavlink.MAVLINK_MSG_ID_VFR_HUD,
             mavlink.MAVLINK_MSG_ID_GPS_RAW_INT,
-            mavlink.MAVLINK_MSG_ID_ATTITUDE,
             mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
         ):
-            self._perintah(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, interval_us, percobaan=2)
+            try:
+                self._perintah(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, interval_us, percobaan=2)
+            except VehicleError:
+                continue
 
     def _tunggu(self, syarat: Callable[[], bool], timeout: float, pesan: str) -> None:
         batas = time.monotonic() + timeout

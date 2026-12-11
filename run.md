@@ -13,4 +13,7 @@ python3 main.py --camera 0 --device xpu --loop-hz 0 --no-mavlink --show
 
 # 3. Bandingkan iGPU vs CPU di NUC
 python3 main.py --camera 0 --device cpu --loop-hz 0 --no-mavlink --show
+
+# 4. Mode Visual Debugging lengkap (garis 320px, garis kuning y_batas, koneksi waypoint gerbang, error_x)
+python3 main.py --camera 0 --device xpu --loop-hz 0 --debug
 ```

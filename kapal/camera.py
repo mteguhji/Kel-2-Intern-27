@@ -75,11 +75,10 @@ class FrameEnhancer:
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def proses(self, frame: np.ndarray) -> np.ndarray:
-        """Terapkan CLAHE ringan pada kanal luminance (LAB) agar warna bola lebih tegas."""
+        """Terapkan CLAHE ringan pada kanal luminance (LAB) tanpa alokasi split/merge."""
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        l_eq = self._clahe.apply(l_ch)
-        return cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        lab[:, :, 0] = self._clahe.apply(lab[:, :, 0])
+        return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR, dst=lab)
 
 
 class ThreadedCamera:
@@ -174,12 +173,14 @@ class ThreadedCamera:
         while not self._stop_event.is_set():
             ok, frame = self.cap.read()
             now = time.monotonic()
-            if not ok:
+            if not ok or frame is None:
                 with self._cond:
                     self._latest_ok = False
                     self._cond.notify_all()
                 time.sleep(0.01)
                 continue
+            # Jalankan mirror/CLAHE di thread kamera agar paralel dengan inferensi OpenVINO
+            frame = self._post_frame(frame)
             with self._cond:
                 self._latest_ok = True
                 self._latest_frame = frame
@@ -232,7 +233,7 @@ class ThreadedCamera:
 
             if frame is None:
                 return False, None, time.monotonic()
-            return True, self._post_frame(frame), ts
+            return True, frame, ts
 
         # Mode file video: lompati frame tertinggal bila video_speed > 0.
         if self.video_speed > 0.0:

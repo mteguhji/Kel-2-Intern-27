@@ -177,6 +177,9 @@ class GateEstimator:
                 dy = abs(h.y2_ratio - m.y2_ratio)
                 if dy > cfg.beda_y2_maks:
                     continue
+                # Cegah kawin silang bola gerbang depan (sangat dekat) dengan gerbang belakang (masih jauh)
+                if not cocok_terkunci and max(h.y2_ratio, m.y2_ratio) >= 0.72 and min(h.y2_ratio, m.y2_ratio) <= 0.56:
+                    continue
 
                 min_y2 = min(h.y2_ratio, m.y2_ratio)
                 avg_y2 = 0.5 * (h.y2_ratio + m.y2_ratio)
@@ -192,7 +195,7 @@ class GateEstimator:
                     - 0.8 * dy
                     - 0.03 * (a_max / a_min)
                     - (0.35 if terhalang else 0.0)
-                    + (0.20 if cocok_terkunci else 0.0)
+                    + (0.35 if cocok_terkunci else 0.0)
                 )
                 kandidat.append((skor, h, m, lebar_ratio))
 
@@ -275,6 +278,7 @@ class GateCounter:
 
         self._locked_pair: tuple[int, int] | None = None
         self._locked_last_seen_t: float | None = None
+        self._locked_last_y2: float = 0.0
         self._passed_ids: set[tuple[str, int]] = set()
 
     @property
@@ -353,6 +357,7 @@ class GateCounter:
             self._passed_ids.add(("merah", self._locked_pair[1]))
             self._locked_pair = None
             self._locked_last_seen_t = None
+            self._locked_last_y2 = 0.0
         self.reset_arming()
         return True
 
@@ -400,17 +405,28 @@ class GateCounter:
                 else None
             )
             if pair_now is not None:
-                if not self._armed or self._locked_pair is None:
+                if self._locked_pair is None:
                     self._locked_pair = pair_now
                     self._locked_last_seen_t = t
+                    self._locked_last_y2 = gate.y2_max_ratio
                 elif pair_now == self._locked_pair:
                     self._locked_last_seen_t = t
+                    self._locked_last_y2 = gate.y2_max_ratio
+                elif not self._armed:
+                    # Ganti kunci hanya jika gerbang baru jelas lebih dekat atau pasangan lama hilang >= 0,28 dtk
+                    lama_hilang = (t - (self._locked_last_seen_t or t)) >= 0.28
+                    lebih_dekat = gate.y2_max_ratio > (self._locked_last_y2 + 0.04)
+                    if lebih_dekat or lama_hilang:
+                        self._locked_pair = pair_now
+                        self._locked_last_seen_t = t
+                        self._locked_last_y2 = gate.y2_max_ratio
 
             sisi_dekat = gate.hijau.y2_ratio >= y_batas or gate.merah.y2_ratio >= y_batas
             if sisi_dekat and gate.lebar_ratio >= cfg.lebar_dekat:
                 if not self._armed and pair_now is not None:
                     self._locked_pair = pair_now
                     self._locked_last_seen_t = t
+                    self._locked_last_y2 = gate.y2_max_ratio
                 self._armed = True
                 if gate.area_ratio > self._peak_area:
                     self._peak_area = gate.area_ratio
@@ -424,6 +440,7 @@ class GateCounter:
         ):
             self._locked_pair = None
             self._locked_last_seen_t = None
+            self._locked_last_y2 = 0.0
 
         # Arming asinkron bila kedua sisi sempat dekat dalam jendela waktu
         if (

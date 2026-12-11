@@ -119,7 +119,10 @@ python3 main.py --camera 0 --device xpu --alamat /dev/ttyACM0
 # 2. Tambah --enhance jika webcam gelap/pudar
 python3 main.py --camera /dev/v4l/by-id/<kamera> --device xpu --alamat /dev/ttyACM0 --enhance
 
-# 3. Tes di SITL + preview minimal (hanya kotak deteksi + FPS)
+# 3. Tes di SITL + GUI debug lengkap (garis 320px, garis kuning y_batas, koneksi waypoint gerbang, error_x)
+python3 main.py --camera 0 --mirror --river-only --debug
+
+# 4. Preview minimal super ringan (hanya kotak deteksi + FPS + speed)
 python3 main.py --camera 0 --mirror --river-only --show
 
 # 4. Tes koneksi Pixhawk tanpa arm/gerak
